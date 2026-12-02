@@ -1,0 +1,1180 @@
+#!/usr/bin/env bash
+# ==============================================================================
+#  ROS 2 Humble + CUDA + WSL2 Simülasyon Kontrol Merkezi
+#  Dosya: ~/ros2_merkez.sh
+#  Not: Mevcut .sh dosyalarina (sim_baslat.sh, slam_baslat.sh, nav2_baslat.sh,
+#       devriye_baslat.sh) ve sistem konfigurasyonlarina dokunmadan calisir.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# Renk ve Bicimlendirme Tanimlari
+# ------------------------------------------------------------------------------
+if [ -t 1 ]; then
+    C_RESET='\033[0m'
+    C_BOLD='\033[1m'
+    C_RED='\033[0;31m'
+    C_GREEN='\033[0;32m'
+    C_YELLOW='\033[1;33m'
+    C_BLUE='\033[0;34m'
+    C_CYAN='\033[0;36m'
+    C_MAGENTA='\033[0;35m'
+    C_GRAY='\033[0;90m'
+else
+    C_RESET='' C_BOLD='' C_RED='' C_GREEN='' C_YELLOW='' C_BLUE='' C_CYAN='' C_MAGENTA='' C_GRAY=''
+fi
+
+# ------------------------------------------------------------------------------
+# Varsayilan Yapilandirma (Menuden degistirilebilir)
+# ------------------------------------------------------------------------------
+ROS_DISTRO_NAME="humble"
+ROS_SETUP="/opt/ros/${ROS_DISTRO_NAME}/setup.bash"
+GAZEBO_SETUP="/usr/share/gazebo/setup.sh"
+ROS2_WS_DIR="${HOME}/ros2_ws"
+MAPS_DIR="${HOME}/haritalar"
+
+TB3_MODEL="${TURTLEBOT3_MODEL:-burger}"
+GAZEBO_WORLD="turtlebot3_world.launch.py"
+ACTIVE_MAP="${MAPS_DIR}/ilk_haritam.yaml"
+ACTIVE_PARAMS="${MAPS_DIR}/my_burger.yaml"
+RMW_IMPL="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
+
+WAIT_GAZEBO=8
+WAIT_NAV2=10
+
+# Bu script tarafindan baslatilan arka plan PID'leri
+MANAGED_PIDS=()
+LAST_LAUNCHED_PID=""
+
+# ------------------------------------------------------------------------------
+# Yardimci Cikti Fonksiyonlari
+# ------------------------------------------------------------------------------
+info()    { echo -e "${C_CYAN}[BILGI]${C_RESET} $*"; }
+ok()      { echo -e "${C_GREEN}[OK]${C_RESET} $*"; }
+warn()    { echo -e "${C_YELLOW}[UYARI]${C_RESET} $*"; }
+err()     { echo -e "${C_RED}[HATA]${C_RESET} $*"; }
+section() { echo -e "\n${C_BOLD}${C_BLUE}=== $* ===${C_RESET}"; }
+
+pause_screen() {
+    echo ""
+    read -r -p "Devam etmek icin Enter'a basin..." _
+}
+
+confirm_yn() {
+    local prompt="$1"
+    local default="${2:-n}"
+    local ans
+    if [[ "$default" == "e" || "$default" == "E" ]]; then
+        read -r -p "$prompt [E/h]: " ans
+        ans="${ans:-E}"
+    else
+        read -r -p "$prompt [e/H]: " ans
+        ans="${ans:-H}"
+    fi
+    [[ "$ans" =~ ^[EeYy]$ ]]
+}
+
+# ------------------------------------------------------------------------------
+# Ortam Hazirlama (ROS 2 + CUDA + WSL2 GPU + Gazebo + Workspace)
+# ------------------------------------------------------------------------------
+append_path_unique() {
+    local var_name="$1"
+    local new_dir="$2"
+    [ -d "$new_dir" ] || return 0
+    local current_val="${!var_name:-}"
+    case ":${current_val}:" in
+        *":${new_dir}:"*) ;;
+        *)
+            if [ -z "$current_val" ]; then
+                export "${var_name}=${new_dir}"
+            else
+                export "${var_name}=${new_dir}:${current_val}"
+            fi
+            ;;
+    esac
+}
+
+prepare_env() {
+    # CUDA & WSL2 NVIDIA kutuphaneleri
+    append_path_unique PATH "/usr/local/cuda/bin"
+    append_path_unique LD_LIBRARY_PATH "/usr/local/cuda/lib64"
+    append_path_unique LD_LIBRARY_PATH "/usr/lib/wsl/lib"
+
+    # ROS 2 Humble
+    if [ -f "$ROS_SETUP" ]; then
+        # shellcheck disable=SC1090
+        source "$ROS_SETUP"
+    fi
+
+    # Gazebo Classic
+    if [ -f "$GAZEBO_SETUP" ]; then
+        # shellcheck disable=SC1090
+        source "$GAZEBO_SETUP"
+    fi
+
+    # Kullanici Workspace'i (ros2_ws)
+    if [ -f "${ROS2_WS_DIR}/install/setup.bash" ]; then
+        # shellcheck disable=SC1090
+        source "${ROS2_WS_DIR}/install/setup.bash"
+    fi
+
+    # ROS 2, WSLg ve GPU degiskenleri
+    export TURTLEBOT3_MODEL="$TB3_MODEL"
+    export RMW_IMPLEMENTATION="$RMW_IMPL"
+    export MESA_D3D12_DEFAULT_ADAPTER_NAME="NVIDIA"
+    export QT_QPA_PLATFORM="xcb"
+    export GDK_BACKEND="x11"
+
+    local tb3_models="/opt/ros/${ROS_DISTRO_NAME}/share/turtlebot3_gazebo/models"
+    if [ -d "$tb3_models" ]; then
+        case ":${GAZEBO_MODEL_PATH:-}:" in
+            *":${tb3_models}:"*) ;;
+            *) export GAZEBO_MODEL_PATH="${GAZEBO_MODEL_PATH:+${GAZEBO_MODEL_PATH}:}${tb3_models}" ;;
+        esac
+    fi
+}
+
+# Alt xterm pencereleri icin tek satirlik ortam hazirlama komutu uretir
+build_env_cmd() {
+    cat <<EOF
+export PATH="/usr/local/cuda/bin:\$PATH"
+export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib/wsl/lib:\${LD_LIBRARY_PATH:-}"
+[ -f "${ROS_SETUP}" ] && source "${ROS_SETUP}"
+[ -f "${GAZEBO_SETUP}" ] && source "${GAZEBO_SETUP}"
+[ -f "${ROS2_WS_DIR}/install/setup.bash" ] && source "${ROS2_WS_DIR}/install/setup.bash"
+export TURTLEBOT3_MODEL="${TB3_MODEL}"
+export RMW_IMPLEMENTATION="${RMW_IMPL}"
+export MESA_D3D12_DEFAULT_ADAPTER_NAME="NVIDIA"
+export QT_QPA_PLATFORM="xcb"
+export GDK_BACKEND="x11"
+export GAZEBO_MODEL_PATH="\${GAZEBO_MODEL_PATH:+\${GAZEBO_MODEL_PATH}:}/opt/ros/${ROS_DISTRO_NAME}/share/turtlebot3_gazebo/models"
+EOF
+}
+
+# xterm ve DISPLAY on kontrolu
+check_gui_ready() {
+    local ok_flag=0
+    if ! command -v xterm >/dev/null 2>&1; then
+        err "xterm kurulu degil! Menuden [3] Paket Kurulumu ile 'xterm' kurabilirsiniz."
+        ok_flag=1
+    fi
+    if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+        warn "DISPLAY ve WAYLAND_DISPLAY tanimli degil. WSLg/X11 pencere acilamayabilir."
+    fi
+    return $ok_flag
+}
+
+# Yeni bir xterm penceresinde komut baslatir ve PID'i global degiskenlere kaydeder
+launch_in_xterm() {
+    local title="$1"
+    local geometry="$2"
+    local cmd="$3"
+    local env_block
+    env_block="$(build_env_cmd)"
+
+    xterm -fa 'Monospace' -fs 11 -T "$title" -geometry "$geometry" \
+        -e bash -c "${env_block}; echo '--- ${title} ---'; ${cmd}; echo ''; echo '[Islem sonlandi. Pencere acik birakildi.]'; exec bash" \
+        >/dev/null 2>&1 &
+    LAST_LAUNCHED_PID=$!
+    MANAGED_PIDS+=("$LAST_LAUNCHED_PID")
+}
+
+# Onceki Gazebo sureclerini temizle
+cleanup_gazebo() {
+    if pgrep -x gzserver >/dev/null 2>&1 || pgrep -x gzclient >/dev/null 2>&1; then
+        info "Onceki Gazebo surecleri (gzserver/gzclient) temizleniyor..."
+        pkill -9 gzserver gzclient 2>/dev/null || true
+        sleep 1
+    fi
+}
+
+# Belirli PID listesini ve Gazebo'yu temizce kapat
+stop_scenario_pids() {
+    local pids=("$@")
+    info "Senaryo surecleri durduruluyor..."
+    for p in "${pids[@]}"; do
+        if kill -0 "$p" 2>/dev/null; then
+            pkill -P "$p" 2>/dev/null || true
+            kill "$p" 2>/dev/null || true
+        fi
+    done
+    pkill -9 gzserver gzclient 2>/dev/null || true
+    ok "Senaryo kapatildi."
+}
+
+# Senaryo acildiktan sonra kullaniciya kontrol ver (dur / menuye don)
+scenario_control_prompt() {
+    local scenario_name="$1"
+    shift
+    local pids=("$@")
+
+    echo ""
+    echo -e "${C_GREEN}${C_BOLD}${scenario_name} baslatildi!${C_RESET}"
+    echo -e "  ${C_YELLOW}[k]${C_RESET} veya ${C_YELLOW}Ctrl+C${C_RESET} -> Bu senaryoyu kapat ve ana menuye don"
+    echo -e "  ${C_CYAN}[m]${C_RESET}             -> Surecleri ACIK BIRAK ve ana menuye don (orn. Harita Kaydetmek icin)"
+    echo ""
+
+    local cancelled=0
+    trap 'cancelled=1' SIGINT
+
+    local choice=""
+    while true; do
+        if [ "$cancelled" -eq 1 ]; then
+            echo ""
+            stop_scenario_pids "${pids[@]}"
+            break
+        fi
+        read -r -p "Seciminiz [k/m]: " choice || {
+            echo ""
+            stop_scenario_pids "${pids[@]}"
+            break
+        }
+        case "$choice" in
+            k|K)
+                stop_scenario_pids "${pids[@]}"
+                break
+                ;;
+            m|M)
+                info "Surecler arka planda calismaya devam ediyor. Ana menuye donuluyor..."
+                break
+                ;;
+            *)
+                warn "Lutfen 'k' (kapat) veya 'm' (acik birakip menuye don) girin."
+                ;;
+        esac
+    done
+
+    trap - SIGINT
+}
+
+# Paket kontrol yardimcisi
+check_and_install_pkgs() {
+    local group_name="$1"
+    shift
+    local pkgs=("$@")
+    local missing=()
+
+    for pkg in "${pkgs[@]}"; do
+        if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+            missing+=("$pkg")
+        fi
+    done
+
+    if [ ${#missing[@]} -eq 0 ]; then
+        ok "${group_name}: Tum paketler zaten kurulu (${#pkgs[@]} paket)."
+        return 0
+    fi
+
+    warn "${group_name} icin eksik paketler (${#missing[@]} adet):"
+    for m in "${missing[@]}"; do
+        echo "   - $m"
+    done
+
+    if confirm_yn "Bu eksik paketleri apt ile kurmak ister misiniz?" "e"; then
+        sudo apt update && sudo apt install -y "${missing[@]}"
+        if [ $? -eq 0 ]; then
+            ok "${group_name} paketleri basariyla kuruldu."
+        else
+            err "${group_name} paket kurulumunda hata olustu!"
+            return 1
+        fi
+    else
+        info "Kurulum atlandi."
+    fi
+}
+
+# ==============================================================================
+# [1] SISTEM, ROS 2, CUDA & WSLg SAGLIK KONTROLU
+# ==============================================================================
+action_health_check() {
+    prepare_env
+    section "1. Sistem & WSL2 Bilgileri"
+    if [ -f /etc/os-release ]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        echo "  OS              : ${PRETTY_NAME:-Bilinmiyor}"
+    fi
+    echo "  WSL Distro      : ${WSL_DISTRO_NAME:-WSL disi / tespit edilemedi}"
+    echo "  DISPLAY         : ${DISPLAY:-<tanimsiz>}"
+    echo "  WAYLAND_DISPLAY : ${WAYLAND_DISPLAY:-<tanimsiz>}"
+    echo "  XTerm           : $(command -v xterm >/dev/null 2>&1 && echo 'Kurulu' || echo 'EKSIK')"
+
+    section "2. GPU & CUDA Durumu"
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        local gpu_info
+        gpu_info="$(nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>/dev/null)"
+        if [ -n "$gpu_info" ]; then
+            ok "NVIDIA GPU      : $gpu_info"
+        else
+            warn "nvidia-smi bulundu ancak GPU bilgisi okunamadi."
+        fi
+    else
+        err "nvidia-smi bulunamadi (WSL NVIDIA surucu koprusu eksik olabilir)."
+    fi
+
+    if command -v nvcc >/dev/null 2>&1; then
+        local nvcc_ver
+        nvcc_ver="$(nvcc --version | grep -E 'release' | sed 's/^.*release /CUDA /')"
+        ok "CUDA Toolkit    : $nvcc_ver ($(command -v nvcc))"
+    else
+        warn "nvcc bulunamadi (CUDA Toolkit kurulu degil veya PATH'te degil)."
+    fi
+
+    if command -v glxinfo >/dev/null 2>&1; then
+        local renderer
+        renderer="$(glxinfo -B 2>/dev/null | grep -E 'OpenGL renderer' | cut -d: -f2- | xargs)"
+        [ -n "$renderer" ] && info "OpenGL Renderer : $renderer"
+    fi
+
+    section "3. ROS 2 Humble & Paket Durumu"
+    if [ -f "$ROS_SETUP" ]; then
+        ok "ROS 2 Setup     : $ROS_SETUP (Distro: ${ROS_DISTRO:-humble})"
+    else
+        err "ROS 2 Humble kurulu degil ($ROS_SETUP yok)."
+    fi
+    echo "  RMW             : ${RMW_IMPLEMENTATION}"
+    echo "  TB3 Model       : ${TURTLEBOT3_MODEL}"
+
+    local check_list=(
+        "ros-humble-desktop"
+        "ros-humble-rmw-cyclonedds-cpp"
+        "ros-humble-gazebo-ros-pkgs"
+        "ros-humble-turtlebot3-simulations"
+        "ros-humble-cartographer-ros"
+        "ros-humble-slam-toolbox"
+        "ros-humble-navigation2"
+        "ros-humble-turtlebot3-navigation2"
+        "ros-humble-rqt-robot-steering"
+        "ros-humble-teleop-twist-keyboard"
+        "ros-humble-ros-gz-sim"
+    )
+    for p in "${check_list[@]}"; do
+        if dpkg -s "$p" >/dev/null 2>&1; then
+            echo -e "  ${C_GREEN}[+]${C_RESET} $p"
+        else
+            echo -e "  ${C_RED}[-]${C_RESET} $p (eksik)"
+        fi
+    done
+
+    section "4. Workspace, Haritalar & Mevcut Scriptler"
+    if [ -d "${ROS2_WS_DIR}/src" ]; then
+        ok "Workspace       : ${ROS2_WS_DIR}"
+        echo "  src paketleri   : $(ls -1 "${ROS2_WS_DIR}/src" 2>/dev/null | tr '\n' ' ')"
+        if [ -f "${ROS2_WS_DIR}/install/setup.bash" ]; then
+            ok "Derleme durumu  : install/setup.bash mevcut"
+        else
+            warn "Derleme durumu  : install/setup.bash yok (colcon build gerekli)"
+        fi
+    else
+        warn "Workspace bulunamadi: ${ROS2_WS_DIR}"
+    fi
+
+    if [ -d "$MAPS_DIR" ]; then
+        ok "Harita klasoru  : $MAPS_DIR"
+        ls -1 "$MAPS_DIR" | sed 's/^/   - /'
+    else
+        warn "Harita klasoru yok: $MAPS_DIR"
+    fi
+
+    echo "  Mevcut .sh dosyalari (dokunulmadan korunuyor):"
+    for f in sim_baslat.sh slam_baslat.sh nav2_baslat.sh devriye_baslat.sh; do
+        if [ -f "${HOME}/${f}" ]; then
+            echo "   - ~/${f}"
+        fi
+    done
+}
+
+# ==============================================================================
+# [2] CUDA & WSL2 GPU ORTAMI HAZIRLAMA / KONTROL
+# ==============================================================================
+action_cuda_setup() {
+    while true; do
+        clear
+        section "CUDA & WSL2 GPU Hazirlama Menusu"
+        echo "  1) NVIDIA GPU (nvidia-smi) & CUDA (nvcc) ayrintili durumunu goster"
+        echo "  2) CUDA Toolkit kurulumunu kontrol et / eksikse kur (WSL-Ubuntu 22.04)"
+        echo "  3) WSL2 OpenGL / D3D12 (NVIDIA GPU hizlandirma) test et"
+        echo "  4) Mevcut oturum icin CUDA + WSLg ortam degiskenlerini yazdir"
+        echo "  0) Ana menuye don"
+        echo ""
+        read -r -p "Seciminiz: " sub
+
+        case "$sub" in
+            1)
+                prepare_env
+                echo ""
+                if command -v nvidia-smi >/dev/null 2>&1; then
+                    nvidia-smi
+                else
+                    err "nvidia-smi bulunamadi!"
+                fi
+                echo ""
+                if command -v nvcc >/dev/null 2>&1; then
+                    nvcc --version
+                else
+                    warn "nvcc bulunamadi."
+                fi
+                echo ""
+                ls -ld /usr/local/cuda* 2>/dev/null || warn "/usr/local/cuda* dizini yok."
+                pause_screen
+                ;;
+            2)
+                prepare_env
+                if command -v nvcc >/dev/null 2>&1; then
+                    ok "CUDA Toolkit zaten kurulu: $(nvcc --version | grep release)"
+                    if ! confirm_yn "Yine de CUDA deposu/paket guncellemesini kontrol etmek ister misiniz?" "n"; then
+                        pause_screen
+                        continue
+                    fi
+                fi
+
+                echo ""
+                info "WSL Ubuntu 22.04 icin CUDA Toolkit kurulumu (NVIDIA surucusu Windows host'tan gelir; sadece cuda-toolkit kurulur)."
+                if [ -f "${HOME}/cuda-keyring_1.1-1_all.deb" ]; then
+                    ok "Mevcut keyring dosyasi bulundu: ~/cuda-keyring_1.1-1_all.deb"
+                else
+                    warn "~/cuda-keyring_1.1-1_all.deb bulunamadi, gerekirse indirilecek."
+                fi
+
+                if confirm_yn "CUDA apt keyring kontrolu ve 'cuda-toolkit' kurulumunu baslatmak ister misiniz?" "n"; then
+                    if ! dpkg -s cuda-keyring >/dev/null 2>&1; then
+                        if [ -f "${HOME}/cuda-keyring_1.1-1_all.deb" ]; then
+                            sudo dpkg -i "${HOME}/cuda-keyring_1.1-1_all.deb"
+                        else
+                            wget -O /tmp/cuda-keyring_1.1-1_all.deb \
+                                https://developer.download.nvidia.com/compute/cuda/repos/wsl-ubuntu/x86_64/cuda-keyring_1.1-1_all.deb \
+                                && sudo dpkg -i /tmp/cuda-keyring_1.1-1_all.deb
+                        fi
+                    else
+                        ok "cuda-keyring zaten kurulu."
+                    fi
+                    sudo apt update && sudo apt install -y cuda-toolkit
+                    prepare_env
+                    command -v nvcc >/dev/null 2>&1 && ok "CUDA hazir: $(nvcc --version | grep release)"
+                fi
+                pause_screen
+                ;;
+            3)
+                prepare_env
+                echo ""
+                if ! command -v glxinfo >/dev/null 2>&1; then
+                    warn "glxinfo (mesa-utils) kurulu degil."
+                    if confirm_yn "mesa-utils paketini kurup OpenGL testi yapmak ister misiniz?" "e"; then
+                        sudo apt update && sudo apt install -y mesa-utils
+                    else
+                        pause_screen
+                        continue
+                    fi
+                fi
+                info "MESA_D3D12_DEFAULT_ADAPTER_NAME=${MESA_D3D12_DEFAULT_ADAPTER_NAME} ile OpenGL bilgisi:"
+                glxinfo -B 2>/dev/null | grep -E "OpenGL vendor|OpenGL renderer|OpenGL version|direct rendering" || warn "glxinfo cikti uretemedi (DISPLAY kontrol edin)."
+                pause_screen
+                ;;
+            4)
+                prepare_env
+                echo ""
+                info "Aktif ortam degiskenleri (mevcut .bashrc degistirilmeden uygulanir):"
+                echo "  PATH (CUDA)                     : $(echo "$PATH" | tr ':' '\n' | grep cuda | head -n 1)"
+                echo "  LD_LIBRARY_PATH                 : ${LD_LIBRARY_PATH:-<bos>}"
+                echo "  MESA_D3D12_DEFAULT_ADAPTER_NAME : ${MESA_D3D12_DEFAULT_ADAPTER_NAME}"
+                echo "  QT_QPA_PLATFORM                 : ${QT_QPA_PLATFORM}"
+                echo "  GDK_BACKEND                     : ${GDK_BACKEND}"
+                echo "  RMW_IMPLEMENTATION              : ${RMW_IMPLEMENTATION}"
+                echo "  TURTLEBOT3_MODEL                : ${TURTLEBOT3_MODEL}"
+                pause_screen
+                ;;
+            0) return 0 ;;
+            *) warn "Gecersiz secim."; sleep 1 ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# [3] ROS 2 HUMBLE & SIMULASYON PAKETLERI KURULUMU
+# ==============================================================================
+action_ros2_install() {
+    while true; do
+        clear
+        section "ROS 2 Humble & Paket Kurulum Menusu"
+        echo "  1) ROS 2 Humble Temel Kurulum (depo + ros-humble-desktop + ros-dev-tools)"
+        echo "  2) Temel Gazebo + TurtleBot3 + RQt + Teleop Paketleri"
+        echo "  3) SLAM Paketleri (Cartographer + SLAM Toolbox)"
+        echo "  4) Nav2 Navigasyon Paketleri (navigation2 + nav2-bringup + turtlebot3-navigation2)"
+        echo "  5) Gazebo Ignition / Gz Sim Koprusu (ros-humble-ros-gz*)"
+        echo "  6) TUM gruplari sirayla kontrol et ve eksikleri kur"
+        echo "  0) Ana menuye don"
+        echo ""
+        read -r -p "Seciminiz: " sub
+
+        local BASE_PKGS=(
+            "xterm"
+            "ros-humble-rmw-cyclonedds-cpp"
+            "ros-humble-gazebo-ros-pkgs"
+            "ros-humble-turtlebot3"
+            "ros-humble-turtlebot3-msgs"
+            "ros-humble-turtlebot3-simulations"
+            "ros-humble-rqt-robot-steering"
+            "ros-humble-teleop-twist-keyboard"
+        )
+        local SLAM_PKGS=(
+            "ros-humble-cartographer"
+            "ros-humble-cartographer-ros"
+            "ros-humble-turtlebot3-cartographer"
+            "ros-humble-slam-toolbox"
+        )
+        local NAV2_PKGS=(
+            "ros-humble-navigation2"
+            "ros-humble-nav2-bringup"
+            "ros-humble-turtlebot3-navigation2"
+            "ros-humble-nav2-simple-commander"
+        )
+        local GZ_PKGS=(
+            "ros-humble-ros-gz"
+            "ros-humble-ros-gz-sim"
+            "ros-humble-ros-gz-bridge"
+        )
+
+        case "$sub" in
+            1)
+                if [ -f "$ROS_SETUP" ]; then
+                    ok "ROS 2 Humble zaten kurulu ($ROS_SETUP)."
+                else
+                    warn "ROS 2 Humble bulunamadi."
+                    if confirm_yn "ROS 2 Humble deposunu ekleyip ros-humble-desktop kurmak ister misiniz?" "e"; then
+                        sudo apt update
+                        sudo apt install -y locales software-properties-common curl
+                        sudo locale-gen en_US en_US.UTF-8
+                        sudo update-locale LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8
+                        export LANG=en_US.UTF-8
+                        sudo add-apt-repository universe -y
+                        sudo curl -sSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
+                            -o /usr/share/keyrings/ros-archive-keyring.gpg
+                        echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu $(. /etc/os-release && echo "$UBUNTU_CODENAME") main" \
+                            | sudo tee /etc/apt/sources.list.d/ros2.list > /dev/null
+                        sudo apt update
+                        sudo apt install -y ros-humble-desktop ros-dev-tools
+                        ok "ROS 2 Humble temel kurulumu tamamlandi."
+                    fi
+                fi
+                pause_screen
+                ;;
+            2) check_and_install_pkgs "Temel Simulasyon" "${BASE_PKGS[@]}"; pause_screen ;;
+            3) check_and_install_pkgs "SLAM (Cartographer & Toolbox)" "${SLAM_PKGS[@]}"; pause_screen ;;
+            4) check_and_install_pkgs "Nav2 Navigasyon" "${NAV2_PKGS[@]}"; pause_screen ;;
+            5) check_and_install_pkgs "ROS-Gz (Ignition/Gz Sim)" "${GZ_PKGS[@]}"; pause_screen ;;
+            6)
+                check_and_install_pkgs "Temel Simulasyon" "${BASE_PKGS[@]}"
+                check_and_install_pkgs "SLAM (Cartographer & Toolbox)" "${SLAM_PKGS[@]}"
+                check_and_install_pkgs "Nav2 Navigasyon" "${NAV2_PKGS[@]}"
+                check_and_install_pkgs "ROS-Gz (Ignition/Gz Sim)" "${GZ_PKGS[@]}"
+                pause_screen
+                ;;
+            0) return 0 ;;
+            *) warn "Gecersiz secim."; sleep 1 ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# [4] ROS 2 WORKSPACE (~/ros2_ws) DERLEME
+# ==============================================================================
+action_build_ws() {
+    prepare_env
+    section "ROS 2 Workspace Derleme (${ROS2_WS_DIR})"
+    if [ ! -d "${ROS2_WS_DIR}/src" ]; then
+        err "${ROS2_WS_DIR}/src klasoru bulunamadi!"
+        pause_screen
+        return 1
+    fi
+
+    echo "Mevcut paketler (src/):"
+    ls -1 "${ROS2_WS_DIR}/src" | sed 's/^/  - /'
+    echo ""
+    echo "  1) Tum workspace'i derle (colcon build)"
+    echo "  2) Tum workspace'i symlink ile derle (colcon build --symlink-install)"
+    echo "  3) Sadece tek bir paketi derle (orn: engel_kacis)"
+    echo "  0) Geri don"
+    echo ""
+    read -r -p "Seciminiz: " sub
+
+    case "$sub" in
+        1)
+            (cd "$ROS2_WS_DIR" && colcon build) && ok "Derleme tamamlandi." || err "Derleme basarisiz!"
+            prepare_env
+            pause_screen
+            ;;
+        2)
+            (cd "$ROS2_WS_DIR" && colcon build --symlink-install) && ok "Symlink derleme tamamlandi." || err "Derleme basarisiz!"
+            prepare_env
+            pause_screen
+            ;;
+        3)
+            read -r -p "Paket adi [engel_kacis]: " pkg_name
+            pkg_name="${pkg_name:-engel_kacis}"
+            (cd "$ROS2_WS_DIR" && colcon build --packages-select "$pkg_name") \
+                && ok "'${pkg_name}' derlendi." || err "'${pkg_name}' derlenemedi!"
+            prepare_env
+            pause_screen
+            ;;
+        0) return 0 ;;
+        *) warn "Gecersiz secim."; sleep 1 ;;
+    esac
+}
+
+# ==============================================================================
+# [5] SENARYO 1: TEMEL SIMULASYON (Gazebo + RViz2 + Kontrol)
+# ==============================================================================
+scenario_basic_sim() {
+    prepare_env
+    check_gui_ready || { pause_screen; return 1; }
+
+    section "Senaryo 1: Temel Simulasyon"
+    echo "  Robot Modeli : $TB3_MODEL"
+    echo "  Dunya        : $GAZEBO_WORLD"
+    echo ""
+    echo "Kontrol aracini secin:"
+    echo "  1) RQt Robot Steering (GUI slider - sim_baslat.sh varsayilani)"
+    echo "  2) Klavye Teleop (turtlebot3_teleop)"
+    echo "  3) Kontrol araci acma (sadece Gazebo + RViz2)"
+    read -r -p "Secim [1]: " ctrl_choice
+    ctrl_choice="${ctrl_choice:-1}"
+
+    cleanup_gazebo
+    local pids=()
+
+    info "[1/3] Gazebo baslatiliyor (${GAZEBO_WORLD})..."
+    launch_in_xterm "1 - Gazebo (${TB3_MODEL})" "90x24+0+0" "ros2 launch turtlebot3_gazebo ${GAZEBO_WORLD}"
+    pids+=("$LAST_LAUNCHED_PID")
+    info "Gazebo ve topic'lerin ayaga kalkmasi icin ${WAIT_GAZEBO} sn bekleniyor..."
+    sleep "$WAIT_GAZEBO"
+
+    info "[2/3] RViz2 baslatiliyor..."
+    launch_in_xterm "2 - RViz2" "90x24+600+0" "ros2 launch turtlebot3_bringup rviz2.launch.py"
+    pids+=("$LAST_LAUNCHED_PID")
+    sleep 3
+
+    case "$ctrl_choice" in
+        1)
+            info "[3/3] RQt Robot Steering baslatiliyor..."
+            launch_in_xterm "3 - Robot Steering" "90x24+0+400" "ros2 run rqt_robot_steering rqt_robot_steering"
+            pids+=("$LAST_LAUNCHED_PID")
+            ;;
+        2)
+            info "[3/3] TurtleBot3 Klavye Teleop baslatiliyor..."
+            launch_in_xterm "3 - Teleop Keyboard" "90x24+0+400" "ros2 run turtlebot3_teleop teleop_keyboard"
+            pids+=("$LAST_LAUNCHED_PID")
+            ;;
+        3)
+            info "[3/3] Kontrol araci atlandi."
+            ;;
+    esac
+
+    scenario_control_prompt "Temel Simulasyon" "${pids[@]}"
+}
+
+# ==============================================================================
+# [6] SENARYO 2: SLAM HARITALAMA (Cartographer / SLAM Toolbox)
+# ==============================================================================
+scenario_slam() {
+    prepare_env
+    check_gui_ready || { pause_screen; return 1; }
+
+    section "Senaryo 2: SLAM Haritalama"
+    echo "  Robot Modeli : $TB3_MODEL"
+    echo "  Dunya        : $GAZEBO_WORLD"
+    echo ""
+    echo "SLAM motorunu secin:"
+    echo "  1) Cartographer SLAM + RViz2 (slam_baslat.sh varsayilani)"
+    echo "  2) SLAM Toolbox (online_async) + RViz2"
+    read -r -p "Secim [1]: " slam_engine
+    slam_engine="${slam_engine:-1}"
+
+    echo ""
+    echo "Robot surus aracini secin:"
+    echo "  1) RQt Robot Steering (GUI)"
+    echo "  2) Klavye Teleop (turtlebot3_teleop)"
+    read -r -p "Secim [1]: " ctrl_choice
+    ctrl_choice="${ctrl_choice:-1}"
+
+    cleanup_gazebo
+    local pids=()
+
+    info "[1/3] Gazebo baslatiliyor (${GAZEBO_WORLD})..."
+    launch_in_xterm "1 - Gazebo (${TB3_MODEL})" "90x24+0+0" "ros2 launch turtlebot3_gazebo ${GAZEBO_WORLD}"
+    pids+=("$LAST_LAUNCHED_PID")
+    sleep "$WAIT_GAZEBO"
+
+    if [ "$slam_engine" == "2" ]; then
+        info "[2/3] SLAM Toolbox (online_async) baslatiliyor..."
+        launch_in_xterm "2 - SLAM Toolbox" "90x24+600+0" "ros2 launch slam_toolbox online_async_launch.py use_sim_time:=True"
+        pids+=("$LAST_LAUNCHED_PID")
+        sleep 3
+        info "RViz2 baslatiliyor..."
+        launch_in_xterm "2b - RViz2" "90x24+600+380" "ros2 launch turtlebot3_bringup rviz2.launch.py"
+        pids+=("$LAST_LAUNCHED_PID")
+    else
+        info "[2/3] Cartographer SLAM + RViz2 baslatiliyor..."
+        launch_in_xterm "2 - Cartographer SLAM & RViz2" "90x24+600+0" "ros2 launch turtlebot3_cartographer cartographer.launch.py use_sim_time:=True"
+        pids+=("$LAST_LAUNCHED_PID")
+    fi
+    sleep 4
+
+    if [ "$ctrl_choice" == "2" ]; then
+        info "[3/3] Klavye Teleop baslatiliyor..."
+        launch_in_xterm "3 - Teleop Keyboard" "90x24+0+400" "ros2 run turtlebot3_teleop teleop_keyboard"
+        pids+=("$LAST_LAUNCHED_PID")
+    else
+        info "[3/3] RQt Robot Steering baslatiliyor..."
+        launch_in_xterm "3 - Robot Steering" "90x24+0+400" "ros2 run rqt_robot_steering rqt_robot_steering"
+        pids+=("$LAST_LAUNCHED_PID")
+    fi
+
+    echo ""
+    info "Ipucu: Harita olustuktan sonra 'm' ile ana menuye donup [9 -> 9] Harita Kaydet secenegini kullanabilirsiniz!"
+    scenario_control_prompt "SLAM Haritalama" "${pids[@]}"
+}
+
+# ==============================================================================
+# [7] SENARYO 3: NAV2 OTONOM NAVIGASYON
+# ==============================================================================
+scenario_nav2() {
+    prepare_env
+    check_gui_ready || { pause_screen; return 1; }
+
+    section "Senaryo 3: Nav2 Otonom Navigasyon"
+    echo "  Robot Modeli : $TB3_MODEL"
+    echo "  Dunya        : $GAZEBO_WORLD"
+    echo "  Harita       : $ACTIVE_MAP"
+    echo "  Parametreler : $ACTIVE_PARAMS"
+    echo ""
+
+    if [ ! -f "$ACTIVE_MAP" ]; then
+        err "Harita dosyasi bulunamadi: $ACTIVE_MAP"
+        warn "Menuden [10] Ayarlar ile gecerli bir harita secin veya SLAM ile harita olusturun."
+        pause_screen
+        return 1
+    fi
+
+    local nav_cmd="ros2 launch turtlebot3_navigation2 navigation2.launch.py use_sim_time:=True map:=${ACTIVE_MAP}"
+    if [ -f "$ACTIVE_PARAMS" ]; then
+        nav_cmd+=" params_file:=${ACTIVE_PARAMS}"
+    else
+        warn "Ozel parametre dosyasi bulunamadi (${ACTIVE_PARAMS}), varsayilan Nav2 parametreleri kullanilacak."
+    fi
+
+    cleanup_gazebo
+    local pids=()
+
+    info "[1/2] Gazebo baslatiliyor (${GAZEBO_WORLD})..."
+    launch_in_xterm "1 - Gazebo (${TB3_MODEL})" "90x24+0+0" "ros2 launch turtlebot3_gazebo ${GAZEBO_WORLD}"
+    pids+=("$LAST_LAUNCHED_PID")
+    info "Gazebo icin ${WAIT_NAV2} sn bekleniyor..."
+    sleep "$WAIT_NAV2"
+
+    info "[2/2] Nav2 + RViz2 baslatiliyor..."
+    launch_in_xterm "2 - Nav2 & RViz2" "90x24+600+0" "$nav_cmd"
+    pids+=("$LAST_LAUNCHED_PID")
+
+    echo ""
+    info "RViz2 uzerinden once '2D Pose Estimate', sonra 'Nav2 Goal' ile hedef verebilirsiniz."
+    scenario_control_prompt "Nav2 Otonom Navigasyon" "${pids[@]}"
+}
+
+# ==============================================================================
+# [8] SENARYO 4: OTONOM DEVRIYE (Gazebo + Nav2 + engel_kacis/nav2_devriye)
+# ==============================================================================
+scenario_patrol() {
+    prepare_env
+    check_gui_ready || { pause_screen; return 1; }
+
+    section "Senaryo 4: Otonom Devriye (engel_kacis / nav2_devriye)"
+    echo "  Robot Modeli : $TB3_MODEL"
+    echo "  Dunya        : $GAZEBO_WORLD"
+    echo "  Harita       : $ACTIVE_MAP"
+    echo "  Parametreler : $ACTIVE_PARAMS"
+    echo ""
+
+    if [ ! -f "$ACTIVE_MAP" ]; then
+        err "Harita dosyasi bulunamadi: $ACTIVE_MAP"
+        pause_screen
+        return 1
+    fi
+
+    if ! ros2 pkg list 2>/dev/null | grep -qx "engel_kacis"; then
+        warn "'engel_kacis' paketi install icinde gorunmuyor!"
+        if confirm_yn "Simdi ~/ros2_ws icinde 'engel_kacis' paketini derlemek ister misiniz?" "e"; then
+            (cd "$ROS2_WS_DIR" && colcon build --packages-select engel_kacis) || {
+                err "Derleme basarisiz!"
+                pause_screen
+                return 1
+            }
+            prepare_env
+        else
+            pause_screen
+            return 1
+        fi
+    fi
+
+    local nav_cmd="ros2 launch turtlebot3_navigation2 navigation2.launch.py use_sim_time:=True map:=${ACTIVE_MAP}"
+    [ -f "$ACTIVE_PARAMS" ] && nav_cmd+=" params_file:=${ACTIVE_PARAMS}"
+
+    cleanup_gazebo
+    local pids=()
+
+    info "[1/3] Gazebo baslatiliyor (${GAZEBO_WORLD})..."
+    launch_in_xterm "1 - Gazebo (${TB3_MODEL})" "90x24+0+0" "ros2 launch turtlebot3_gazebo ${GAZEBO_WORLD}"
+    pids+=("$LAST_LAUNCHED_PID")
+    info "Gazebo icin ${WAIT_NAV2} sn bekleniyor..."
+    sleep "$WAIT_NAV2"
+
+    info "[2/3] Nav2 + RViz2 baslatiliyor..."
+    launch_in_xterm "2 - Nav2 & RViz2" "90x24+600+0" "$nav_cmd"
+    pids+=("$LAST_LAUNCHED_PID")
+    info "Nav2 icin 6 sn bekleniyor..."
+    sleep 6
+
+    info "[3/3] Otonom Devriye dugumu baslatiliyor (ros2 run engel_kacis nav2_devriye)..."
+    launch_in_xterm "3 - Otonom Devriye (Python)" "90x24+0+400" "ros2 run engel_kacis nav2_devriye"
+    pids+=("$LAST_LAUNCHED_PID")
+
+    scenario_control_prompt "Otonom Devriye Sistemi" "${pids[@]}"
+}
+
+# ==============================================================================
+# [9] MANUEL / MODULER TEKIL BILESEN BASLATICI
+# ==============================================================================
+action_modular_menu() {
+    prepare_env
+    while true; do
+        clear
+        section "Manuel / Moduler Bilesen Baslatici (Tek Tek)"
+        echo -e "  ${C_GRAY}Aktif: Model=${TB3_MODEL} | Dunya=${GAZEBO_WORLD} | Harita=$(basename "$ACTIVE_MAP")${C_RESET}"
+        echo ""
+        echo "  1) Sadece Gazebo Dunyasi baslat (${GAZEBO_WORLD})"
+        echo "  2) Sadece RViz2 baslat (turtlebot3_bringup)"
+        echo "  3) Sadece RQt Robot Steering baslat"
+        echo "  4) Sadece Klavye Teleop baslat (turtlebot3_teleop)"
+        echo "  5) Sadece Cartographer SLAM baslat"
+        echo "  6) Sadece SLAM Toolbox (online_async) baslat"
+        echo "  7) Sadece Nav2 + RViz2 baslat (aktif harita & params ile)"
+        echo "  8) Sadece Otonom Devriye Python dugumu (engel_kacis / nav2_devriye)"
+        echo "  9) Aktif SLAM Haritasini Kaydet (map_saver_cli -> ~/haritalar/)"
+        echo " 10) ROS 2 Topic / Node / TF Durumunu Goruntule (anlik kontrol)"
+        echo " 11) Yeni Hazir ROS 2 + CUDA Terminali Ac (xterm)"
+        echo "  0) Ana menuye don"
+        echo ""
+        read -r -p "Seciminiz: " sub
+
+        case "$sub" in
+            1)
+                check_gui_ready || { pause_screen; continue; }
+                if pgrep -x gzserver >/dev/null 2>&1; then
+                    confirm_yn "Mevcut Gazebo sureci tespit edildi. Once kapatilsin mi?" "e" && cleanup_gazebo
+                fi
+                launch_in_xterm "Gazebo (${GAZEBO_WORLD})" "90x24+0+0" "ros2 launch turtlebot3_gazebo ${GAZEBO_WORLD}" >/dev/null
+                ok "Gazebo ayri pencerede baslatildi."
+                sleep 1
+                ;;
+            2)
+                check_gui_ready || { pause_screen; continue; }
+                launch_in_xterm "RViz2" "90x24+600+0" "ros2 launch turtlebot3_bringup rviz2.launch.py" >/dev/null
+                ok "RViz2 baslatildi."
+                sleep 1
+                ;;
+            3)
+                check_gui_ready || { pause_screen; continue; }
+                launch_in_xterm "RQt Robot Steering" "90x24+0+400" "ros2 run rqt_robot_steering rqt_robot_steering" >/dev/null
+                ok "RQt Robot Steering baslatildi."
+                sleep 1
+                ;;
+            4)
+                check_gui_ready || { pause_screen; continue; }
+                launch_in_xterm "Teleop Keyboard" "90x24+0+400" "ros2 run turtlebot3_teleop teleop_keyboard" >/dev/null
+                ok "Klavye Teleop baslatildi."
+                sleep 1
+                ;;
+            5)
+                check_gui_ready || { pause_screen; continue; }
+                launch_in_xterm "Cartographer SLAM" "90x24+600+0" "ros2 launch turtlebot3_cartographer cartographer.launch.py use_sim_time:=True" >/dev/null
+                ok "Cartographer SLAM baslatildi."
+                sleep 1
+                ;;
+            6)
+                check_gui_ready || { pause_screen; continue; }
+                launch_in_xterm "SLAM Toolbox" "90x24+600+0" "ros2 launch slam_toolbox online_async_launch.py use_sim_time:=True" >/dev/null
+                ok "SLAM Toolbox baslatildi."
+                sleep 1
+                ;;
+            7)
+                check_gui_ready || { pause_screen; continue; }
+                if [ ! -f "$ACTIVE_MAP" ]; then
+                    err "Harita bulunamadi: $ACTIVE_MAP"
+                    pause_screen
+                    continue
+                fi
+                local cmd="ros2 launch turtlebot3_navigation2 navigation2.launch.py use_sim_time:=True map:=${ACTIVE_MAP}"
+                [ -f "$ACTIVE_PARAMS" ] && cmd+=" params_file:=${ACTIVE_PARAMS}"
+                launch_in_xterm "Nav2 & RViz2" "90x24+600+0" "$cmd" >/dev/null
+                ok "Nav2 + RViz2 baslatildi."
+                sleep 1
+                ;;
+            8)
+                check_gui_ready || { pause_screen; continue; }
+                launch_in_xterm "Otonom Devriye" "90x24+0+400" "ros2 run engel_kacis nav2_devriye" >/dev/null
+                ok "nav2_devriye baslatildi."
+                sleep 1
+                ;;
+            9)
+                mkdir -p "$MAPS_DIR"
+                local default_name="harita_$(date +%Y%m%d_%H%M%S)"
+                read -r -p "Kaydedilecek harita adi [${default_name}]: " map_name
+                map_name="${map_name:-$default_name}"
+                local target_path="${MAPS_DIR}/${map_name}"
+                info "Harita kaydediliyor: ${target_path}.yaml / .pgm"
+                if ros2 run nav2_map_server map_saver_cli -f "$target_path"; then
+                    ok "Harita basariyla kaydedildi: ${target_path}.yaml"
+                    if confirm_yn "Bu yeni haritayi aktif Nav2 haritasi olarak secmek ister misiniz?" "e"; then
+                        ACTIVE_MAP="${target_path}.yaml"
+                        ok "Aktif harita guncellendi: $ACTIVE_MAP"
+                    fi
+                else
+                    err "Harita kaydedilemedi! SLAM dugumunun (/map topic'inin) calistigindan emin olun."
+                fi
+                pause_screen
+                ;;
+            10)
+                section "Aktif ROS 2 Dugumleri"
+                ros2 node list 2>/dev/null || warn "Node listesi alinamadi."
+                section "Aktif ROS 2 Topic'leri"
+                ros2 topic list 2>/dev/null || warn "Topic listesi alinamadi."
+                pause_screen
+                ;;
+            11)
+                check_gui_ready || { pause_screen; continue; }
+                launch_in_xterm "ROS 2 + CUDA Terminal" "100x28+120+120" "echo 'ROS 2 (${ROS_DISTRO_NAME}), CUDA ve ros2_ws ortami yuklendi.'; nvcc --version 2>/dev/null | grep release || true" >/dev/null
+                ok "Hazir terminal acildi."
+                sleep 1
+                ;;
+            0) return 0 ;;
+            *) warn "Gecersiz secim."; sleep 1 ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# [10] SIMULASYON AYARLARI
+# ==============================================================================
+action_settings() {
+    while true; do
+        clear
+        section "Simulasyon Yapilandirma Ayarlari"
+        echo "  1) TurtleBot3 Modeli      : ${TB3_MODEL}"
+        echo "  2) Gazebo Dunyasi         : ${GAZEBO_WORLD}"
+        echo "  3) Aktif Harita (.yaml)   : ${ACTIVE_MAP}"
+        echo "  4) Nav2 Parametre (.yaml) : ${ACTIVE_PARAMS}"
+        echo "  5) RMW Implementation     : ${RMW_IMPL}"
+        echo "  6) Gazebo Bekleme Suresi  : ${WAIT_GAZEBO} sn (Nav2 icin: ${WAIT_NAV2} sn)"
+        echo "  0) Ana menuye don"
+        echo ""
+        read -r -p "Degistirmek istediginiz ayar: " sub
+
+        case "$sub" in
+            1)
+                echo "  1) burger"
+                echo "  2) waffle"
+                echo "  3) waffle_pi"
+                read -r -p "Model secin [1-3]: " m
+                case "$m" in
+                    1) TB3_MODEL="burger" ;;
+                    2) TB3_MODEL="waffle" ;;
+                    3) TB3_MODEL="waffle_pi" ;;
+                    *) warn "Degisiklik yapilmadi." ;;
+                esac
+                ;;
+            2)
+                echo "  1) turtlebot3_world.launch.py      (Varsayilan 9 sutunlu dunya)"
+                echo "  2) turtlebot3_house.launch.py      (Ev ortami)"
+                echo "  3) empty_world.launch.py           (Bos dunya)"
+                echo "  4) turtlebot3_dqn_stage1.launch.py (DQN Stage 1)"
+                echo "  5) turtlebot3_dqn_stage2.launch.py (DQN Stage 2)"
+                echo "  6) turtlebot3_dqn_stage3.launch.py (DQN Stage 3)"
+                echo "  7) turtlebot3_dqn_stage4.launch.py (DQN Stage 4)"
+                read -r -p "Dunya secin [1-7]: " w
+                case "$w" in
+                    1) GAZEBO_WORLD="turtlebot3_world.launch.py" ;;
+                    2) GAZEBO_WORLD="turtlebot3_house.launch.py" ;;
+                    3) GAZEBO_WORLD="empty_world.launch.py" ;;
+                    4) GAZEBO_WORLD="turtlebot3_dqn_stage1.launch.py" ;;
+                    5) GAZEBO_WORLD="turtlebot3_dqn_stage2.launch.py" ;;
+                    6) GAZEBO_WORLD="turtlebot3_dqn_stage3.launch.py" ;;
+                    7) GAZEBO_WORLD="turtlebot3_dqn_stage4.launch.py" ;;
+                    *) warn "Degisiklik yapilmadi." ;;
+                esac
+                ;;
+            3)
+                echo "Mevcut haritalar (${MAPS_DIR}):"
+                local maps=()
+                local idx=1
+                shopt -s nullglob
+                for f in "${MAPS_DIR}"/*.yaml; do
+                    if grep -q "^image:" "$f" 2>/dev/null; then
+                        maps+=("$f")
+                        echo "  ${idx}) $(basename "$f") ($f)"
+                        ((idx++))
+                    fi
+                done
+                shopt -u nullglob
+                echo "  ${idx}) Manuel yol gir"
+                read -r -p "Secim: " mc
+                if [[ "$mc" =~ ^[0-9]+$ ]] && [ "$mc" -ge 1 ] && [ "$mc" -lt "$idx" ]; then
+                    ACTIVE_MAP="${maps[$((mc - 1))]}"
+                elif [ "$mc" == "$idx" ]; then
+                    read -r -p "Tam harita .yaml yolu: " custom_map
+                    [ -n "$custom_map" ] && ACTIVE_MAP="$custom_map"
+                fi
+                ;;
+            4)
+                echo "Mevcut parametre/yaml dosyalari (${MAPS_DIR}):"
+                ls -1 "${MAPS_DIR}"/*.yaml 2>/dev/null | sed 's/^/  - /'
+                read -r -p "Parametre .yaml tam yolu [${ACTIVE_PARAMS}]: " custom_p
+                [ -n "$custom_p" ] && ACTIVE_PARAMS="$custom_p"
+                ;;
+            5)
+                echo "  1) rmw_cyclonedds_cpp (WSL2 icin onerilen)"
+                echo "  2) rmw_fastrtps_cpp   (ROS 2 varsayilani)"
+                read -r -p "RMW secin [1-2]: " r
+                case "$r" in
+                    1) RMW_IMPL="rmw_cyclonedds_cpp" ;;
+                    2) RMW_IMPL="rmw_fastrtps_cpp" ;;
+                esac
+                ;;
+            6)
+                read -r -p "Temel/SLAM Gazebo bekleme suresi (sn) [${WAIT_GAZEBO}]: " wg
+                [[ "$wg" =~ ^[0-9]+$ ]] && WAIT_GAZEBO="$wg"
+                read -r -p "Nav2/Devriye Gazebo bekleme suresi (sn) [${WAIT_NAV2}]: " wn
+                [[ "$wn" =~ ^[0-9]+$ ]] && WAIT_NAV2="$wn"
+                ;;
+            0) return 0 ;;
+            *) warn "Gecersiz secim."; sleep 1 ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# [11] AKTIF SURECLERI LISTELE & TEMIZLE
+# ==============================================================================
+action_process_manager() {
+    section "Aktif ROS 2 / Gazebo / XTerm Surecleri"
+    local procs
+    procs="$(pgrep -af 'gzserver|gzclient|rviz2|cartographer|slam_toolbox|nav2|rqt_robot_steering|nav2_devriye|teleop_keyboard|xterm' 2>/dev/null | grep -v "ros2_merkez.sh" || true)"
+    if [ -z "$procs" ]; then
+        ok "Arka planda calisan ROS 2 / Gazebo sureci yok."
+    else
+        echo "$procs"
+    fi
+
+    echo ""
+    echo "  1) Sadece Gazebo sureclerini kapat (gzserver, gzclient)"
+    echo "  2) Bu scriptin actigi tum xterm pencerelerini + Gazebo'yu kapat"
+    echo "  3) TUM ROS 2 / Gazebo / RViz2 / Nav2 / RQt sureclerini zorla temizle"
+    echo "  0) Geri don"
+    echo ""
+    read -r -p "Seciminiz: " sub
+
+    case "$sub" in
+        1)
+            pkill -9 gzserver gzclient 2>/dev/null || true
+            ok "Gazebo surecleri temizlendi."
+            pause_screen
+            ;;
+        2)
+            stop_scenario_pids "${MANAGED_PIDS[@]}"
+            MANAGED_PIDS=()
+            pause_screen
+            ;;
+        3)
+            if confirm_yn "Tum Gazebo, RViz2, Nav2, SLAM ve RQt surecleri sonlandirilsin mi?" "n"; then
+                stop_scenario_pids "${MANAGED_PIDS[@]}"
+                MANAGED_PIDS=()
+                pkill -9 -f 'rviz2|cartographer|slam_toolbox|bt_navigator|controller_server|planner_server|amcl|map_server|rqt_robot_steering|nav2_devriye|robot_state_publisher' 2>/dev/null || true
+                ok "Tum simülasyon surecleri temizlendi."
+            fi
+            pause_screen
+            ;;
+        0) return 0 ;;
+    esac
+}
+
+# ==============================================================================
+# CIKIS YONETIMI
+# ==============================================================================
+action_exit() {
+    local alive=0
+    for p in "${MANAGED_PIDS[@]}"; do
+        kill -0 "$p" 2>/dev/null && alive=1
+    done
+    if pgrep -x gzserver >/dev/null 2>&1 || [ "$alive" -eq 1 ]; then
+        if confirm_yn "Arka planda acik kalan simulasyon/Gazebo surecleri kapatilsin mi?" "e"; then
+            stop_scenario_pids "${MANAGED_PIDS[@]}"
+        fi
+    fi
+    echo -e "${C_GREEN}Gorusmek uzere!${C_RESET}"
+    exit 0
+}
+
+# ==============================================================================
+# ANA MENU
+# ==============================================================================
+show_main_menu() {
+    clear
+    echo -e "${C_BOLD}${C_CYAN}======================================================================${C_RESET}"
+    echo -e "${C_BOLD}${C_CYAN}       ROS 2 HUMBLE + CUDA + WSL2 SIMULASYON KONTROL MERKEZI          ${C_RESET}"
+    echo -e "${C_BOLD}${C_CYAN}======================================================================${C_RESET}"
+    echo -e " ${C_GRAY}Model:${C_RESET} ${C_YELLOW}${TB3_MODEL}${C_RESET} | ${C_GRAY}Dunya:${C_RESET} ${C_YELLOW}${GAZEBO_WORLD%.launch.py}${C_RESET} | ${C_GRAY}Harita:${C_RESET} ${C_YELLOW}$(basename "$ACTIVE_MAP")${C_RESET}"
+    echo -e "${C_CYAN}----------------------------------------------------------------------${C_RESET}"
+    echo -e " ${C_BOLD}${C_GREEN}[HAZIRLIK & KURULUM]${C_RESET}"
+    echo "   1) Sistem, ROS 2, CUDA & WSLg Saglik Kontrolu (Tanilama)"
+    echo "   2) CUDA & WSL2 GPU Ortami Hazirlama / Test"
+    echo "   3) ROS 2 Humble & Simulasyon Paketleri Kurulum / Eksik Tamamlama"
+    echo "   4) ROS 2 Workspace (~/ros2_ws) Derleme (colcon build)"
+    echo ""
+    echo -e " ${C_BOLD}${C_BLUE}[HAZIR SIMULASYON SENARYOLARI]${C_RESET}"
+    echo "   5) Temel Simulasyon      (Gazebo + RViz2 + RQt / Teleop)"
+    echo "   6) SLAM Haritalama       (Gazebo + Cartographer / SLAM Toolbox)"
+    echo "   7) Nav2 Navigasyon       (Gazebo + Nav2 + RViz2 + Kayitli Harita)"
+    echo "   8) Otonom Devriye        (Gazebo + Nav2 + engel_kacis/nav2_devriye)"
+    echo ""
+    echo -e " ${C_BOLD}${C_MAGENTA}[MANUEL KONTROL & YONETIM]${C_RESET}"
+    echo "   9) Tek Tek Moduler Bilesen Baslatici (+ Harita Kaydet / Terminal)"
+    echo "  10) Simulasyon Ayarlari   (Model, Dunya, Harita, RMW, Sureler)"
+    echo "  11) Aktif Surecleri Goruntule & Temizle"
+    echo "   0) Cikis"
+    echo -e "${C_CYAN}======================================================================${C_RESET}"
+}
+
+# Komut satiri kisayolu: --check ile dogrudan saglik kontrolu
+if [[ "${1:-}" == "--check" ]]; then
+    action_health_check
+    exit 0
+fi
+
+# Ana Dongu
+prepare_env
+while true; do
+    show_main_menu
+    read -r -p "Hangi islemi yapmak istersiniz? [0-11]: " main_choice
+    case "$main_choice" in
+        1)  action_health_check; pause_screen ;;
+        2)  action_cuda_setup ;;
+        3)  action_ros2_install ;;
+        4)  action_build_ws ;;
+        5)  scenario_basic_sim ;;
+        6)  scenario_slam ;;
+        7)  scenario_nav2 ;;
+        8)  scenario_patrol ;;
+        9)  action_modular_menu ;;
+        10) action_settings ;;
+        11) action_process_manager ;;
+        0|q|Q) action_exit ;;
+        *)  warn "Gecersiz secim! Lutfen 0-11 arasi bir deger girin."; sleep 1 ;;
+    esac
+done
