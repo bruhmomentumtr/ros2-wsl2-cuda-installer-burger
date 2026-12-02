@@ -52,6 +52,7 @@ info()    { echo -e "${C_CYAN}[BILGI]${C_RESET} $*"; }
 ok()      { echo -e "${C_GREEN}[OK]${C_RESET} $*"; }
 warn()    { echo -e "${C_YELLOW}[UYARI]${C_RESET} $*"; }
 err()     { echo -e "${C_RED}[HATA]${C_RESET} $*"; }
+tip()     { echo -e "${C_MAGENTA}[IPUCU]${C_RESET} $*"; }
 section() { echo -e "\n${C_BOLD}${C_BLUE}=== $* ===${C_RESET}"; }
 
 pause_screen() {
@@ -201,20 +202,58 @@ stop_scenario_pids() {
     ok "Senaryo kapatildi."
 }
 
-# Senaryo acildiktan sonra kullaniciya kontrol ver (dur / menuye don)
+# Aktif SLAM /map topic'ini ~/haritalar/ altina kaydeder
+save_current_map() {
+    prepare_env
+    mkdir -p "$MAPS_DIR"
+    local world_slug="${GAZEBO_WORLD%.launch.py}"
+    local default_name="harita_${world_slug}_$(date +%Y%m%d_%H%M%S)"
+
+    echo ""
+    section "Harita Kaydetme (map_saver_cli)"
+    tip "Eski haritalarinizi ezmemek icin farkli bir isim verin (varsayilan isim otomatik benzersiz uretilir)."
+    tip "Kaydetmeden once RViz2'de siyah duvarlarin ve gri bos alanlarin netlestiginden emin olun."
+    echo "  Mevcut kayitli haritalar: $(ls -1 "${MAPS_DIR}"/*.yaml 2>/dev/null | xargs -n1 basename 2>/dev/null | tr '\n' ' ' || echo '(yok)')"
+    echo ""
+    read -r -p "Kaydedilecek harita adi [${default_name}]: " map_name
+    map_name="${map_name:-$default_name}"
+    local target_path="${MAPS_DIR}/${map_name}"
+
+    info "Harita kaydediliyor: ${target_path}.yaml ve ${target_path}.pgm ..."
+    if ros2 run nav2_map_server map_saver_cli -f "$target_path"; then
+        ok "Harita basariyla kaydedildi: ${target_path}.yaml"
+        if confirm_yn "Bu yeni haritayi [7] Nav2 icin aktif harita olarak secmek ister misiniz?" "e"; then
+            ACTIVE_MAP="${target_path}.yaml"
+            ok "Aktif Nav2 haritasi guncellendi: $ACTIVE_MAP"
+            tip "Simdi 'k' ile SLAM'i kapatip ana menuden [7] Nav2 ile bu haritada otonom navigasyon baslatabilirsiniz!"
+        fi
+    else
+        err "Harita kaydedilemedi! SLAM dugumunun (/map topic'inin) aktif oldugundan emin olun."
+        tip "Gazebo ve SLAM yeni acildiysa 5-10 sn bekleyip tekrar 's' ile deneyebilirsiniz."
+    fi
+}
+
+# Senaryo acildiktan sonra kullaniciya kontrol ver (dur / menuye don / SLAM'da harita kaydet)
 scenario_control_prompt() {
     local scenario_name="$1"
-    shift
+    local mode="$2"
+    shift 2
     local pids=("$@")
 
     echo ""
     echo -e "${C_GREEN}${C_BOLD}${scenario_name} baslatildi!${C_RESET}"
+    if [ "$mode" == "slam" ]; then
+        echo -e "  ${C_GREEN}${C_BOLD}[s]${C_RESET}             -> HARITAYI SIMDI KAYDET (~/haritalar/ altina - SLAM kapanmaz)"
+    fi
     echo -e "  ${C_YELLOW}[k]${C_RESET} veya ${C_YELLOW}Ctrl+C${C_RESET} -> Bu senaryoyu kapat ve ana menuye don"
-    echo -e "  ${C_CYAN}[m]${C_RESET}             -> Surecleri ACIK BIRAK ve ana menuye don (orn. Harita Kaydetmek icin)"
+    echo -e "  ${C_CYAN}[m]${C_RESET}             -> Surecleri ACIK BIRAK ve ana menuye don (ek modul acmak icin)"
     echo ""
 
     local cancelled=0
     trap 'cancelled=1' SIGINT
+
+    local prompt_label="[k/m]"
+    [ "$mode" == "slam" ] && prompt_label="[s/k/m]"
 
     local choice=""
     while true; do
@@ -223,22 +262,38 @@ scenario_control_prompt() {
             stop_scenario_pids "${pids[@]}"
             break
         fi
-        read -r -p "Seciminiz [k/m]: " choice || {
+        read -r -p "Seciminiz ${prompt_label}: " choice || {
             echo ""
             stop_scenario_pids "${pids[@]}"
             break
         }
         case "$choice" in
+            s|S)
+                if [ "$mode" == "slam" ]; then
+                    trap - SIGINT
+                    save_current_map
+                    trap 'cancelled=1' SIGINT
+                    echo ""
+                    tip "SLAM hala acik! Taramaya devam edip tekrar [s] ile kaydedebilir veya [k] ile kapatabilirsiniz."
+                else
+                    warn "Harita kaydetme kisayolu [s] sadece SLAM senaryosunda aktiftir."
+                fi
+                ;;
             k|K)
                 stop_scenario_pids "${pids[@]}"
                 break
                 ;;
             m|M)
                 info "Surecler arka planda calismaya devam ediyor. Ana menuye donuluyor..."
+                tip "Acik surecleri daha sonra [11] Surec Yonetimi menusuyle kapatabilirsiniz."
                 break
                 ;;
             *)
-                warn "Lutfen 'k' (kapat) veya 'm' (acik birakip menuye don) girin."
+                if [ "$mode" == "slam" ]; then
+                    warn "Lutfen 's' (harita kaydet), 'k' (kapat) veya 'm' (acik birakip menuye don) girin."
+                else
+                    warn "Lutfen 'k' (kapat) veya 'm' (acik birakip menuye don) girin."
+                fi
                 ;;
         esac
     done
@@ -381,6 +436,10 @@ action_health_check() {
             echo "   - ~/${f}"
         fi
     done
+
+    echo ""
+    tip "Eksik/hata goruyorsaniz: GPU/CUDA icin [2], ROS 2 paketleri icin [3], ~/ros2_ws icin [4] menulerini kullanin."
+    tip "Her sey [OK] ise dogrudan [5] Temel Simulasyon, [6] SLAM veya [7] Nav2 baslatabilirsiniz."
 }
 
 # ==============================================================================
@@ -390,6 +449,9 @@ action_cuda_setup() {
     while true; do
         clear
         section "CUDA & WSL2 GPU Hazirlama Menusu"
+        tip "WSL2'de ekran karti surucusu Windows'tan gelir; WSL icine sadece 'cuda-toolkit' kurulur (asla linux-nvidia-driver kurmayin)."
+        tip "Gazebo/RViz2 yavas aciliyorsa [3] ile OpenGL renderer'in 'D3D12 (NVIDIA ...)' oldugunu dogrulayin."
+        echo ""
         echo "  1) NVIDIA GPU (nvidia-smi) & CUDA (nvcc) ayrintili durumunu goster"
         echo "  2) CUDA Toolkit kurulumunu kontrol et / eksikse kur (WSL-Ubuntu 22.04)"
         echo "  3) WSL2 OpenGL / D3D12 (NVIDIA GPU hizlandirma) test et"
@@ -495,6 +557,9 @@ action_ros2_install() {
     while true; do
         clear
         section "ROS 2 Humble & Paket Kurulum Menusu"
+        tip "Ilk kurulum sirasi: Once [1] ROS 2 Humble temel kurulumu, sonra ihtiyaca gore [2-5] veya hepsi icin [6]."
+        tip "Bu menu mevcut kurulu paketlere dokunmaz; sadece eksik olanlari bulur ve kurmadan once onay ister."
+        echo ""
         echo "  1) ROS 2 Humble Temel Kurulum (depo + ros-humble-desktop + ros-dev-tools)"
         echo "  2) Temel Gazebo + TurtleBot3 + RQt + Teleop Paketleri"
         echo "  3) SLAM Paketleri (Cartographer + SLAM Toolbox)"
@@ -580,6 +645,9 @@ action_ros2_install() {
 action_build_ws() {
     prepare_env
     section "ROS 2 Workspace Derleme (${ROS2_WS_DIR})"
+    tip "Python kodlarini (orn. nav2_devriye.py) sik duzenliyorsaniz [2] (--symlink-install) secin; degisiklikler aninda gecerli olur."
+    tip "Yeni paket eklediginizde veya C++ degistirdiginizde [1] veya [3] ile derleyip bu script icinden direkt calistirabilirsiniz."
+    echo ""
     if [ ! -d "${ROS2_WS_DIR}/src" ]; then
         err "${ROS2_WS_DIR}/src klasoru bulunamadi!"
         pause_screen
@@ -631,9 +699,12 @@ scenario_basic_sim() {
     echo "  Robot Modeli : $TB3_MODEL"
     echo "  Dunya        : $GAZEBO_WORLD"
     echo ""
+    tip "Ne zaman kullanilir? Gazebo dunyasini, LiDAR taramasini (/scan) ve robot surusunu hizlica test etmek icin."
+    tip "Farkli dunya veya robot modeli icin once ana menuden [10] Ayarlar'i degistirebilirsiniz."
+    echo ""
     echo "Kontrol aracini secin:"
-    echo "  1) RQt Robot Steering (GUI slider - sim_baslat.sh varsayilani)"
-    echo "  2) Klavye Teleop (turtlebot3_teleop)"
+    echo "  1) RQt Robot Steering (GUI slider - fare ile kolay surus)"
+    echo "  2) Klavye Teleop (W/A/S/D/X tuslari ile klavyeden surus)"
     echo "  3) Kontrol araci acma (sadece Gazebo + RViz2)"
     read -r -p "Secim [1]: " ctrl_choice
     ctrl_choice="${ctrl_choice:-1}"
@@ -668,7 +739,14 @@ scenario_basic_sim() {
             ;;
     esac
 
-    scenario_control_prompt "Temel Simulasyon" "${pids[@]}"
+    echo ""
+    tip "SIMDI NE YAPMALI?"
+    echo "   1) Gazebo ve RViz2 pencerelerinin tam acilmasini bekleyin."
+    echo "   2) RQt slider'lari (veya Klavye Teleop penceresinde W/A/S/D, durmak icin Space/S) ile robotu surun."
+    echo "   3) RViz2'de lazer taramasinin (/scan) ve robot hareketinin eszamanli degistigini gorun."
+    echo "   4) Bitince bu terminalde [k] (veya Ctrl+C) ile her seyi temizce kapatin."
+
+    scenario_control_prompt "Temel Simulasyon" "normal" "${pids[@]}"
 }
 
 # ==============================================================================
@@ -682,9 +760,12 @@ scenario_slam() {
     echo "  Robot Modeli : $TB3_MODEL"
     echo "  Dunya        : $GAZEBO_WORLD"
     echo ""
+    tip "Ne zaman kullanilir? Secili Gazebo dunyasini gezerek sifirdan 2D harita (.yaml + .pgm) cikarmak icin."
+    tip "Eski taramalarinizdan bagimsizdir: [10] Ayarlar'dan baska bir dunya (orn. turtlebot3_house) secip yeni harita cikarabilirsiniz."
+    echo ""
     echo "SLAM motorunu secin:"
-    echo "  1) Cartographer SLAM + RViz2 (slam_baslat.sh varsayilani)"
-    echo "  2) SLAM Toolbox (online_async) + RViz2"
+    echo "  1) Cartographer SLAM + RViz2 (hizli ve otomatik RViz2 acilisi)"
+    echo "  2) SLAM Toolbox (online_async - buyuk haritalar & loop-closure icin guclu)"
     read -r -p "Secim [1]: " slam_engine
     slam_engine="${slam_engine:-1}"
 
@@ -729,8 +810,13 @@ scenario_slam() {
     fi
 
     echo ""
-    info "Ipucu: Harita olustuktan sonra 'm' ile ana menuye donup [9 -> 9] Harita Kaydet secenegini kullanabilirsiniz!"
-    scenario_control_prompt "SLAM Haritalama" "${pids[@]}"
+    tip "HARITA TARAMA & KAYDETME REHBERI (ADIM ADIM):"
+    echo "   1) Robotu RQt veya Klavye Teleop ile YAVASCA tum koridor ve duvar kenarlarindan gecirin."
+    echo "   2) RViz2'de siyah duvarlar ve gri acik alanlar eksiksiz olusana kadar dolasin."
+    echo "   3) Harita hazir oldugunda SLAM'i KAPATMADAN bu terminalde [s] tusuna basin -> Harita ~/haritalar/ altina kaydedilir!"
+    echo "   4) Kaydettikten sonra [k] ile SLAM'i kapatip ana menuden [7] Nav2 ile yeni haritanizda navigasyona gecebilirsiniz."
+
+    scenario_control_prompt "SLAM Haritalama" "slam" "${pids[@]}"
 }
 
 # ==============================================================================
@@ -745,6 +831,8 @@ scenario_nav2() {
     echo "  Dunya        : $GAZEBO_WORLD"
     echo "  Harita       : $ACTIVE_MAP"
     echo "  Parametreler : $ACTIVE_PARAMS"
+    echo ""
+    tip "Harita ile Gazebo dunyasinin birbiriyle eslesmesi gerekir (farkli harita/dunya icin [10] Ayarlar)."
     echo ""
 
     if [ ! -f "$ACTIVE_MAP" ]; then
@@ -775,8 +863,13 @@ scenario_nav2() {
     pids+=("$LAST_LAUNCHED_PID")
 
     echo ""
-    info "RViz2 uzerinden once '2D Pose Estimate', sonra 'Nav2 Goal' ile hedef verebilirsiniz."
-    scenario_control_prompt "Nav2 Otonom Navigasyon" "${pids[@]}"
+    tip "NAV2 KULLANIM REHBERI (ADIM ADIM):"
+    echo "   1) RViz2 acildiginda ust arac cubugundan '2D Pose Estimate' butonuna tiklayin."
+    echo "   2) Haritada robotun Gazebo'daki baslangic noktasina tiklayip burnunun baktigi yone dogru ok surukleyin."
+    echo "   3) Yesil/kirmizi lazer noktalarinin siyah duvarlarla cakistigini gorun (AMCL konumlandi)."
+    echo "   4) Simdi 'Nav2 Goal' butonuna tiklayip gitmek istediginiz noktaya ok surukleyin -> Robot otonom gider!"
+
+    scenario_control_prompt "Nav2 Otonom Navigasyon" "normal" "${pids[@]}"
 }
 
 # ==============================================================================
@@ -791,6 +884,9 @@ scenario_patrol() {
     echo "  Dunya        : $GAZEBO_WORLD"
     echo "  Harita       : $ACTIVE_MAP"
     echo "  Parametreler : $ACTIVE_PARAMS"
+    echo ""
+    tip "nav2_devriye.py, baslangic konumunu otomatik (0.0, 0.0) verir ve tanimli guvenli noktalar arasinda rastgele devriye atar."
+    tip "Farkli bir haritada devriye yaptiracaksaniz ~/ros2_ws/src/engel_kacis/engel_kacis/nav2_devriye.py koordinatlarini guncelleyip [4] ile derleyin."
     echo ""
 
     if [ ! -f "$ACTIVE_MAP" ]; then
@@ -836,7 +932,13 @@ scenario_patrol() {
     launch_in_xterm "3 - Otonom Devriye (Python)" "90x24+0+400" "ros2 run engel_kacis nav2_devriye"
     pids+=("$LAST_LAUNCHED_PID")
 
-    scenario_control_prompt "Otonom Devriye Sistemi" "${pids[@]}"
+    echo ""
+    tip "OTONOM DEVRIYE REHBERI:"
+    echo "   1) 3. pencerede 'Nav2 aktif! Yeni harita koordinatlarinda rastgele devriye basliyor...' yazisini bekleyin."
+    echo "   2) Robotun RViz2 ve Gazebo'da engellerden kacinip hedeflere gitmesini izleyin (elle 2D Pose vermenize gerek yok)."
+    echo "   3) Durdurmak icin bu terminalde [k] (veya Ctrl+C) yapin."
+
+    scenario_control_prompt "Otonom Devriye Sistemi" "normal" "${pids[@]}"
 }
 
 # ==============================================================================
@@ -848,6 +950,8 @@ action_modular_menu() {
         clear
         section "Manuel / Moduler Bilesen Baslatici (Tek Tek)"
         echo -e "  ${C_GRAY}Aktif: Model=${TB3_MODEL} | Dunya=${GAZEBO_WORLD} | Harita=$(basename "$ACTIVE_MAP")${C_RESET}"
+        tip "Kendi ozel akisinizi kurmak icin once [1] Gazebo'yu acip ~8 sn bekleyin, sonra istediginiz modulleri ustune ekleyin."
+        tip "SLAM acikken haritayi kaydetmek icin dogrudan [s] veya [9] tusuna basabilirsiniz."
         echo ""
         echo "  1) Sadece Gazebo Dunyasi baslat (${GAZEBO_WORLD})"
         echo "  2) Sadece RViz2 baslat (turtlebot3_bringup)"
@@ -857,7 +961,7 @@ action_modular_menu() {
         echo "  6) Sadece SLAM Toolbox (online_async) baslat"
         echo "  7) Sadece Nav2 + RViz2 baslat (aktif harita & params ile)"
         echo "  8) Sadece Otonom Devriye Python dugumu (engel_kacis / nav2_devriye)"
-        echo "  9) Aktif SLAM Haritasini Kaydet (map_saver_cli -> ~/haritalar/)"
+        echo "  9) [s] Aktif SLAM Haritasini Kaydet (map_saver_cli -> ~/haritalar/)"
         echo " 10) ROS 2 Topic / Node / TF Durumunu Goruntule (anlik kontrol)"
         echo " 11) Yeni Hazir ROS 2 + CUDA Terminali Ac (xterm)"
         echo "  0) Ana menuye don"
@@ -923,22 +1027,8 @@ action_modular_menu() {
                 ok "nav2_devriye baslatildi."
                 sleep 1
                 ;;
-            9)
-                mkdir -p "$MAPS_DIR"
-                local default_name="harita_$(date +%Y%m%d_%H%M%S)"
-                read -r -p "Kaydedilecek harita adi [${default_name}]: " map_name
-                map_name="${map_name:-$default_name}"
-                local target_path="${MAPS_DIR}/${map_name}"
-                info "Harita kaydediliyor: ${target_path}.yaml / .pgm"
-                if ros2 run nav2_map_server map_saver_cli -f "$target_path"; then
-                    ok "Harita basariyla kaydedildi: ${target_path}.yaml"
-                    if confirm_yn "Bu yeni haritayi aktif Nav2 haritasi olarak secmek ister misiniz?" "e"; then
-                        ACTIVE_MAP="${target_path}.yaml"
-                        ok "Aktif harita guncellendi: $ACTIVE_MAP"
-                    fi
-                else
-                    err "Harita kaydedilemedi! SLAM dugumunun (/map topic'inin) calistigindan emin olun."
-                fi
+            9|s|S)
+                save_current_map
                 pause_screen
                 ;;
             10)
@@ -967,6 +1057,9 @@ action_settings() {
     while true; do
         clear
         section "Simulasyon Yapilandirma Ayarlari"
+        tip "Bu ayarlar eski .sh dosyalarini degistirmez; sadece bu oturumdaki yeni baslatilan simulasyonlari etkiler."
+        tip "Farkli bir ortamda ayri tarama yapmak icin [2] Dunya'yi degistirip [6] SLAM -> [s] Harita Kaydet yolunu izleyin."
+        echo ""
         echo "  1) TurtleBot3 Modeli      : ${TB3_MODEL}"
         echo "  2) Gazebo Dunyasi         : ${GAZEBO_WORLD}"
         echo "  3) Aktif Harita (.yaml)   : ${ACTIVE_MAP}"
@@ -1064,6 +1157,8 @@ action_settings() {
 # ==============================================================================
 action_process_manager() {
     section "Aktif ROS 2 / Gazebo / XTerm Surecleri"
+    tip "Gazebo donarsa veya yeni simulasyon acilmazsa [1], sadece bu scriptin pencereleri icin [2], tam temizlik icin [3] secin."
+    echo ""
     local procs
     procs="$(pgrep -af 'gzserver|gzclient|rviz2|cartographer|slam_toolbox|nav2|rqt_robot_steering|nav2_devriye|teleop_keyboard|xterm' 2>/dev/null | grep -v "ros2_merkez.sh" || true)"
     if [ -z "$procs" ]; then
@@ -1132,22 +1227,24 @@ show_main_menu() {
     echo -e " ${C_GRAY}Model:${C_RESET} ${C_YELLOW}${TB3_MODEL}${C_RESET} | ${C_GRAY}Dunya:${C_RESET} ${C_YELLOW}${GAZEBO_WORLD%.launch.py}${C_RESET} | ${C_GRAY}Harita:${C_RESET} ${C_YELLOW}$(basename "$ACTIVE_MAP")${C_RESET}"
     echo -e "${C_CYAN}----------------------------------------------------------------------${C_RESET}"
     echo -e " ${C_BOLD}${C_GREEN}[HAZIRLIK & KURULUM]${C_RESET}"
-    echo "   1) Sistem, ROS 2, CUDA & WSLg Saglik Kontrolu (Tanilama)"
-    echo "   2) CUDA & WSL2 GPU Ortami Hazirlama / Test"
-    echo "   3) ROS 2 Humble & Simulasyon Paketleri Kurulum / Eksik Tamamlama"
-    echo "   4) ROS 2 Workspace (~/ros2_ws) Derleme (colcon build)"
+    echo -e "   1) Sistem, ROS 2, CUDA & WSLg Saglik Kontrolu  ${C_GRAY}(Ilk adim: her sey hazir mi?)${C_RESET}"
+    echo -e "   2) CUDA & WSL2 GPU Ortami Hazirlama / Test     ${C_GRAY}(GPU/nvcc/OpenGL D3D12 kontrol)${C_RESET}"
+    echo -e "   3) ROS 2 Humble & Paket Kurulum / Tamamlama    ${C_GRAY}(Eksik apt paketlerini kur)${C_RESET}"
+    echo -e "   4) ROS 2 Workspace (~/ros2_ws) Derleme         ${C_GRAY}(Kod degisince colcon build)${C_RESET}"
     echo ""
     echo -e " ${C_BOLD}${C_BLUE}[HAZIR SIMULASYON SENARYOLARI]${C_RESET}"
-    echo "   5) Temel Simulasyon      (Gazebo + RViz2 + RQt / Teleop)"
-    echo "   6) SLAM Haritalama       (Gazebo + Cartographer / SLAM Toolbox)"
-    echo "   7) Nav2 Navigasyon       (Gazebo + Nav2 + RViz2 + Kayitli Harita)"
-    echo "   8) Otonom Devriye        (Gazebo + Nav2 + engel_kacis/nav2_devriye)"
+    echo -e "   5) Temel Simulasyon   ${C_GRAY}(Gazebo + RViz2 + RQt/Teleop -> manuel surus & test)${C_RESET}"
+    echo -e "   6) SLAM Haritalama    ${C_GRAY}(Tarama yap, hazir olunca [s] ile haritayi kaydet!)${C_RESET}"
+    echo -e "   7) Nav2 Navigasyon    ${C_GRAY}(Kayitli haritada 2D Pose + Nav2 Goal ile otonom surus)${C_RESET}"
+    echo -e "   8) Otonom Devriye     ${C_GRAY}(Gazebo + Nav2 + engel_kacis/nav2_devriye)${C_RESET}"
     echo ""
     echo -e " ${C_BOLD}${C_MAGENTA}[MANUEL KONTROL & YONETIM]${C_RESET}"
-    echo "   9) Tek Tek Moduler Bilesen Baslatici (+ Harita Kaydet / Terminal)"
-    echo "  10) Simulasyon Ayarlari   (Model, Dunya, Harita, RMW, Sureler)"
-    echo "  11) Aktif Surecleri Goruntule & Temizle"
+    echo -e "   9) Tek Tek Moduler Bilesen Baslatici           ${C_GRAY}(Her modulu ayri baslat / [s] harita kaydet)${C_RESET}"
+    echo -e "  10) Simulasyon Ayarlari                         ${C_GRAY}(Model, dunya, harita, RMW degistir)${C_RESET}"
+    echo -e "  11) Aktif Surecleri Goruntule & Temizle         ${C_GRAY}(Takili Gazebo/ROS2 sureclerini kapat)${C_RESET}"
     echo "   0) Cikis"
+    echo -e "${C_CYAN}----------------------------------------------------------------------${C_RESET}"
+    echo -e " ${C_MAGENTA}[HIZLI REHBER]${C_RESET} Ilk kurulum: 1 -> 2 -> 3 -> 4 | Yeni harita & Nav2: 10 (Dunya) -> 6 (SLAM + [s] Kaydet) -> 7 (Nav2)"
     echo -e "${C_CYAN}======================================================================${C_RESET}"
 }
 

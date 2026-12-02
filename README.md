@@ -12,11 +12,12 @@ WSL2 (Ubuntu 22.04) üzerinde **ROS 2 Humble**, **NVIDIA CUDA / WSLg D3D12 GPU h
   - `~/ros2_ws` workspace derleme (`colcon build`, `--symlink-install`, tek paket)
 - **Hazır Simülasyon Senaryoları:**
   1. **Temel Simülasyon:** Gazebo + RViz2 + RQt Robot Steering veya Klavye Teleop
-  2. **SLAM Haritalama:** Gazebo + Cartographer SLAM / SLAM Toolbox + RQt / Teleop
+  2. **SLAM Haritalama (`[s]` Kısayolu ile Anında Harita Kayıt):** Gazebo + Cartographer SLAM / SLAM Toolbox + RQt / Teleop; tarama sürerken SLAM'ı kapatmadan tek tuşla **`s`** ile haritayı `~/haritalar/` altına kaydedip doğrudan aktif Nav2 haritası olarak atayabilme
   3. **Nav2 Otonom Navigasyon:** Gazebo + Nav2 + RViz2 (kayıtlı harita ve özel parametre `.yaml` ile)
   4. **Otonom Devriye:** Gazebo + Nav2 + `engel_kacis/nav2_devriye` Python düğümü
-- **Manuel / Modüler Bileşen Başlatıcı:** Gazebo, RViz2, RQt, Teleop, Cartographer, SLAM Toolbox, Nav2, `nav2_devriye`, **Harita Kaydet (`map_saver_cli`)**, topic/node kontrolü ve hazır ROS 2 + CUDA `xterm` penceresini tek tek açabilme.
-- **Esnek Süreç Kontrolü:** Senaryoları çalıştırdıktan sonra `k` / `Ctrl+C` ile temizce kapatıp ana menüye dönebilir veya `m` ile süreçleri açık bırakarak ana menüden harita kaydetme gibi ek işlemler yapabilirsiniz.
+- **Her Adımda Yerleşik `[IPUCU]` Rehberi:** Ana menüde, alt menülerde ve senaryo çalışırken hangi anda ne yapılması gerektiğini adım adım gösterir.
+- **Manuel / Modüler Bileşen Başlatıcı:** Gazebo, RViz2, RQt, Teleop, Cartographer, SLAM Toolbox, Nav2, `nav2_devriye`, **Harita Kaydet (`[9]` veya `[s]`)**, topic/node kontrolü ve hazır ROS 2 + CUDA `xterm` penceresini tek tek açabilme.
+- **Esnek Süreç Kontrolü:** Senaryoları çalıştırdıktan sonra SLAM'da `s` ile harita kaydedebilir, `k` / `Ctrl+C` ile temizce kapatıp ana menüye dönebilir veya `m` ile süreçleri açık bırakarak ana menüden ek işlemler yapabilirsiniz.
 - **Canlı Ayarlar:** TurtleBot3 modeli (`burger`, `waffle`, `waffle_pi`), Gazebo dünyası (`turtlebot3_world`, `turtlebot3_house`, `empty_world`, `dqn_stage1..4`), aktif harita/parametre dosyası, RMW ve bekleme süreleri menüden değiştirilebilir.
 
 ## Gereksinimler
@@ -56,12 +57,20 @@ Sadece hızlı sistem, GPU/CUDA ve ROS 2 sağlık kontrolü çalıştırmak içi
 | `3` | ROS 2 Humble & Simülasyon Paketleri Kurulum / Eksik Tamamlama |
 | `4` | ROS 2 Workspace (`~/ros2_ws`) Derleme (`colcon build`) |
 | `5` | Temel Simülasyon (Gazebo + RViz2 + RQt / Teleop) |
-| `6` | SLAM Haritalama (Gazebo + Cartographer / SLAM Toolbox) |
+| `6` | SLAM Haritalama (`[s]` kısayolu ile canlı harita kaydetme) |
 | `7` | Nav2 Otonom Navigasyon (Kayıtlı Harita + RViz2) |
 | `8` | Otonom Devriye (`engel_kacis/nav2_devriye`) |
-| `9` | Tek Tek Modüler Bileşen Başlatıcı (+ Harita Kaydet / Hazır Terminal) |
+| `9` | Tek Tek Modüler Bileşen Başlatıcı (`[s]`/`[9]` Harita Kaydet / Hazır Terminal) |
 | `10` | Simülasyon Ayarları (Model, Dünya, Harita, RMW, Süreler) |
 | `11` | Aktif ROS 2 / Gazebo Süreçlerini Listele & Temizle |
+
+## Hızlı Akış Rehberi
+
+- **İlk kurulum / doğrulama:** `1` (Sağlık Kontrolü) → `2` (CUDA/OpenGL) → `3` (Eksik ROS 2 Paketleri) → `4` (`ros2_ws` Derleme)
+- **Ayrı dünyada yeni harita çıkarıp Nav2 çalıştırma:**
+  1. `10` (Ayarlar) → istediğin Gazebo dünyasını seç (örn. `turtlebot3_house`)
+  2. `6` (SLAM Haritalama) → robotu gezdirip harita netleşince terminalde **`s`** tuşuna basarak haritayı kaydet ve aktif harita olarak onayla
+  3. **`k`** ile SLAM'ı kapat → `7` (Nav2) ile yeni haritada `2D Pose Estimate` + `Nav2 Goal` vererek otonom sürüşü başlat
 
 ## Varsayılan Dizin Beklentileri
 
