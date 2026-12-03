@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # ==============================================================================
-#  ROS 2 Humble + CUDA + WSL2 Simülasyon Kontrol Merkezi
-#  Dosya: ~/ros2_merkez.sh
-#  Not: Mevcut .sh dosyalarina (sim_baslat.sh, slam_baslat.sh, nav2_baslat.sh,
-#       devriye_baslat.sh) ve sistem konfigurasyonlarina dokunmadan calisir.
+#  ROS 2 + GPU/CUDA + Linux / WSL2 Global Simulasyon Kontrol Merkezi
+#  Dosya: ros2_merkez.sh
+#  Uyumluluk: Gercek Linux (Ubuntu/Debian X11 & Wayland) + WSL2 (WSLg)
+#             NVIDIA CUDA'li veya CUDA'siz (Intel/AMD/CPU-only) sistemler
+#  Zorunlu:   xterm (coklu simulasyon pencereleri icin sarttir)
+#  Not: Mevcut .sh dosyalarina ve ~/.bashrc yapilandirmasina dokunmadan calisir.
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -24,8 +26,20 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# Varsayilan Yapilandirma (Menuden degistirilebilir)
+# Varsayilan Yapilandirma & Otomatik Platform Algilama Degiskenleri
 # ------------------------------------------------------------------------------
+IS_WSL=0
+PLATFORM_LABEL="Native Linux"
+OS_PRETTY="Linux"
+OS_CODENAME="jammy"
+OS_VERSION_ID="22.04"
+DISPLAY_SERVER="Bilinmiyor"
+
+HAS_NVIDIA_GPU=0
+HAS_NVIDIA_SMI=0
+HAS_CUDA=0
+GPU_SUMMARY="Tespit edilmedi (CPU / Dahili GPU)"
+
 ROS_DISTRO_NAME="humble"
 ROS_SETUP="/opt/ros/${ROS_DISTRO_NAME}/setup.bash"
 GAZEBO_SETUP="/usr/share/gazebo/setup.sh"
@@ -44,6 +58,7 @@ WAIT_NAV2=10
 # Bu script tarafindan baslatilan arka plan PID'leri
 MANAGED_PIDS=()
 LAST_LAUNCHED_PID=""
+GAZEBO_SOURCED=0
 
 # ------------------------------------------------------------------------------
 # Yardimci Cikti Fonksiyonlari
@@ -75,7 +90,121 @@ confirm_yn() {
 }
 
 # ------------------------------------------------------------------------------
-# Ortam Hazirlama (ROS 2 + CUDA + WSL2 GPU + Gazebo + Workspace)
+# Otomatik Platform, OS, GPU/CUDA, XTerm ve ROS 2 Algilama
+# ------------------------------------------------------------------------------
+has_xterm() {
+    [ "${FORCE_NO_XTERM:-0}" = "1" ] && return 1
+    command -v xterm >/dev/null 2>&1
+}
+
+detect_environment() {
+    # 1. OS bilgisi
+    if [ -f /etc/os-release ]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        OS_PRETTY="${PRETTY_NAME:-Linux}"
+        OS_CODENAME="${UBUNTU_CODENAME:-${VERSION_CODENAME:-jammy}}"
+        OS_VERSION_ID="${VERSION_ID:-22.04}"
+    fi
+
+    # 2. WSL2 vs Gercek (Native) Linux tespiti
+    IS_WSL=0
+    if [ "${FORCE_PLATFORM:-}" = "wsl" ]; then
+        IS_WSL=1
+    elif [ "${FORCE_PLATFORM:-}" = "native" ]; then
+        IS_WSL=0
+    elif [ -n "${WSL_DISTRO_NAME:-}" ] || [ -n "${WSL_INTEROP:-}" ] || grep -qiE "microsoft|wsl" /proc/version 2>/dev/null; then
+        IS_WSL=1
+    fi
+
+    if [ "$IS_WSL" -eq 1 ]; then
+        PLATFORM_LABEL="WSL2 (${WSL_DISTRO_NAME:-$OS_CODENAME})"
+    else
+        PLATFORM_LABEL="Native Linux (${OS_CODENAME})"
+    fi
+
+    # 3. Ekran sunucusu tespiti
+    if [ "$IS_WSL" -eq 1 ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+        DISPLAY_SERVER="WSLg (DISPLAY=${DISPLAY:-yok}, WAYLAND=${WAYLAND_DISPLAY:-yok})"
+    elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        DISPLAY_SERVER="Wayland (WAYLAND=${WAYLAND_DISPLAY}, XWayland=${DISPLAY:-yok})"
+    elif [ -n "${DISPLAY:-}" ]; then
+        DISPLAY_SERVER="X11 (DISPLAY=${DISPLAY})"
+    else
+        DISPLAY_SERVER="Headless (DISPLAY tanimli degil)"
+    fi
+
+    # 4. ROS 2 dagitim tespiti (kurulu olan oncelikli, yoksa Ubuntu surumune gore)
+    if [ -f "/opt/ros/humble/setup.bash" ]; then
+        ROS_DISTRO_NAME="humble"
+    elif [ -f "/opt/ros/jazzy/setup.bash" ]; then
+        ROS_DISTRO_NAME="jazzy"
+    elif [ -f "/opt/ros/iron/setup.bash" ]; then
+        ROS_DISTRO_NAME="iron"
+    elif [ -f "/opt/ros/foxy/setup.bash" ]; then
+        ROS_DISTRO_NAME="foxy"
+    else
+        case "$OS_CODENAME" in
+            noble) ROS_DISTRO_NAME="jazzy" ;;
+            focal) ROS_DISTRO_NAME="foxy" ;;
+            *)     ROS_DISTRO_NAME="humble" ;;
+        esac
+    fi
+    ROS_SETUP="/opt/ros/${ROS_DISTRO_NAME}/setup.bash"
+
+    # 5. GPU & CUDA tespiti (CUDA zorunlu degildir!)
+    HAS_NVIDIA_GPU=0
+    HAS_NVIDIA_SMI=0
+    HAS_CUDA=0
+    GPU_SUMMARY="CPU / Dahili GPU (CUDA yok)"
+
+    if [ "${FORCE_NO_CUDA:-0}" != "1" ]; then
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            local smi_out
+            smi_out="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1)"
+            if [ -n "$smi_out" ]; then
+                HAS_NVIDIA_GPU=1
+                HAS_NVIDIA_SMI=1
+                GPU_SUMMARY="$smi_out"
+            fi
+        fi
+
+        # Gercek Linux'ta nvidia-smi yoksa ama PCI'da NVIDIA kart varsa tespit et
+        if [ "$HAS_NVIDIA_GPU" -eq 0 ] && [ "$IS_WSL" -eq 0 ] && command -v lspci >/dev/null 2>&1; then
+            local pci_nv
+            pci_nv="$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -i nvidia | head -n 1)"
+            if [ -n "$pci_nv" ]; then
+                HAS_NVIDIA_GPU=1
+                GPU_SUMMARY="NVIDIA (surucu kurulu degil)"
+            fi
+        fi
+
+        if command -v nvcc >/dev/null 2>&1 || [ -x "/usr/local/cuda/bin/nvcc" ]; then
+            HAS_CUDA=1
+        fi
+    fi
+
+    # NVIDIA yoksa Native Linux'ta dahili GPU (Intel/AMD/VM) adini yakala
+    if [ "$HAS_NVIDIA_GPU" -eq 0 ] && [ "$IS_WSL" -eq 0 ] && command -v lspci >/dev/null 2>&1; then
+        local pci_gpu
+        pci_gpu="$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | head -n 1 | sed 's/^.*: //')"
+        if [ -n "$pci_gpu" ]; then
+            GPU_SUMMARY="${pci_gpu} (CUDA yok)"
+        fi
+    fi
+
+    # GPU etiketini kisalt
+    if [ "$HAS_NVIDIA_GPU" -eq 1 ] && [ "$HAS_CUDA" -eq 1 ]; then
+        GPU_SHORT="NVIDIA+CUDA"
+    elif [ "$HAS_NVIDIA_GPU" -eq 1 ]; then
+        GPU_SHORT="NVIDIA (CUDA yok)"
+    else
+        GPU_SHORT="CPU/Mesa (CUDA yok)"
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Ortam Hazirlama (Platforma Duyarli: Native Linux & WSL2, CUDA Opsiyonel)
 # ------------------------------------------------------------------------------
 append_path_unique() {
     local var_name="$1"
@@ -95,21 +224,45 @@ append_path_unique() {
 }
 
 prepare_env() {
-    # CUDA & WSL2 NVIDIA kutuphaneleri
-    append_path_unique PATH "/usr/local/cuda/bin"
-    append_path_unique LD_LIBRARY_PATH "/usr/local/cuda/lib64"
-    append_path_unique LD_LIBRARY_PATH "/usr/lib/wsl/lib"
+    detect_environment
 
-    # ROS 2 Humble
+    # CUDA yalnizca mevcutsa (ve FORCE_NO_CUDA=1 degilse) eklenir
+    if [ "${FORCE_NO_CUDA:-0}" != "1" ]; then
+        append_path_unique PATH "/usr/local/cuda/bin"
+        append_path_unique LD_LIBRARY_PATH "/usr/local/cuda/lib64"
+    fi
+
+    # WSL2'ye ozel kutuphane ve D3D12 GPU ayarlari (Native Linux'ta eklenmez!)
+    if [ "$IS_WSL" -eq 1 ]; then
+        append_path_unique LD_LIBRARY_PATH "/usr/lib/wsl/lib"
+        if [ "$HAS_NVIDIA_GPU" -eq 1 ]; then
+            export MESA_D3D12_DEFAULT_ADAPTER_NAME="NVIDIA"
+        else
+            unset MESA_D3D12_DEFAULT_ADAPTER_NAME 2>/dev/null || true
+        fi
+        export QT_QPA_PLATFORM="xcb"
+        export GDK_BACKEND="x11"
+    else
+        # Gercek Linux'ta WSL'e ozel degiskenleri temizle
+        unset MESA_D3D12_DEFAULT_ADAPTER_NAME 2>/dev/null || true
+        # Gercek Linux Wayland oturumunda Gazebo/RViz2/Qt uyumlulugu icin XWayland (xcb)
+        if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+            export QT_QPA_PLATFORM="xcb"
+            export GDK_BACKEND="x11"
+        fi
+    fi
+
+    # ROS 2
     if [ -f "$ROS_SETUP" ]; then
         # shellcheck disable=SC1090
         source "$ROS_SETUP"
     fi
 
-    # Gazebo Classic
-    if [ -f "$GAZEBO_SETUP" ]; then
+    # Gazebo Classic (tekrarli LD_LIBRARY_PATH sismesini onlemek icin bir kez source edilir)
+    if [ "$GAZEBO_SOURCED" -eq 0 ] && [ -f "$GAZEBO_SETUP" ]; then
         # shellcheck disable=SC1090
         source "$GAZEBO_SETUP"
+        GAZEBO_SOURCED=1
     fi
 
     # Kullanici Workspace'i (ros2_ws)
@@ -118,12 +271,8 @@ prepare_env() {
         source "${ROS2_WS_DIR}/install/setup.bash"
     fi
 
-    # ROS 2, WSLg ve GPU degiskenleri
     export TURTLEBOT3_MODEL="$TB3_MODEL"
     export RMW_IMPLEMENTATION="$RMW_IMPL"
-    export MESA_D3D12_DEFAULT_ADAPTER_NAME="NVIDIA"
-    export QT_QPA_PLATFORM="xcb"
-    export GDK_BACKEND="x11"
 
     local tb3_models="/opt/ros/${ROS_DISTRO_NAME}/share/turtlebot3_gazebo/models"
     if [ -d "$tb3_models" ]; then
@@ -134,34 +283,81 @@ prepare_env() {
     fi
 }
 
-# Alt xterm pencereleri icin tek satirlik ortam hazirlama komutu uretir
+# Alt xterm pencereleri icin platforma uygun ortam hazirlama komutu uretir
 build_env_cmd() {
+    local lines=""
+    if [ "${FORCE_NO_CUDA:-0}" != "1" ] && [ -d "/usr/local/cuda/bin" ]; then
+        lines+="export PATH=\"/usr/local/cuda/bin:\$PATH\"; "
+    fi
+    if [ "${FORCE_NO_CUDA:-0}" != "1" ] && [ -d "/usr/local/cuda/lib64" ]; then
+        lines+="export LD_LIBRARY_PATH=\"/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}\"; "
+    fi
+    if [ "$IS_WSL" -eq 1 ]; then
+        [ -d "/usr/lib/wsl/lib" ] && lines+="export LD_LIBRARY_PATH=\"/usr/lib/wsl/lib:\${LD_LIBRARY_PATH:-}\"; "
+        [ "$HAS_NVIDIA_GPU" -eq 1 ] && lines+="export MESA_D3D12_DEFAULT_ADAPTER_NAME=\"NVIDIA\"; "
+        lines+="export QT_QPA_PLATFORM=\"xcb\"; export GDK_BACKEND=\"x11\"; "
+    else
+        lines+="unset MESA_D3D12_DEFAULT_ADAPTER_NAME 2>/dev/null || true; "
+        [ -n "${WAYLAND_DISPLAY:-}" ] && lines+="export QT_QPA_PLATFORM=\"xcb\"; export GDK_BACKEND=\"x11\"; "
+    fi
+
     cat <<EOF
-export PATH="/usr/local/cuda/bin:\$PATH"
-export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib/wsl/lib:\${LD_LIBRARY_PATH:-}"
+${lines}
 [ -f "${ROS_SETUP}" ] && source "${ROS_SETUP}"
 [ -f "${GAZEBO_SETUP}" ] && source "${GAZEBO_SETUP}"
 [ -f "${ROS2_WS_DIR}/install/setup.bash" ] && source "${ROS2_WS_DIR}/install/setup.bash"
 export TURTLEBOT3_MODEL="${TB3_MODEL}"
 export RMW_IMPLEMENTATION="${RMW_IMPL}"
-export MESA_D3D12_DEFAULT_ADAPTER_NAME="NVIDIA"
-export QT_QPA_PLATFORM="xcb"
-export GDK_BACKEND="x11"
 export GAZEBO_MODEL_PATH="\${GAZEBO_MODEL_PATH:+\${GAZEBO_MODEL_PATH}:}/opt/ros/${ROS_DISTRO_NAME}/share/turtlebot3_gazebo/models"
 EOF
 }
 
-# xterm ve DISPLAY on kontrolu
+# ZORUNLU XTerm kontrolu (kurulu degilse aninda kurulum ister, kurulmazsa bloke eder)
+ensure_xterm_required() {
+    if has_xterm; then
+        return 0
+    fi
+
+    echo ""
+    err "ZORUNLU BILESEN EKSIK: 'xterm' kurulu degil!"
+    tip "Bu kontrol merkezinde Gazebo, RViz2, SLAM, Nav2 ve kontrol araclari ayri 'xterm' pencerelerinde calisir."
+    tip "'xterm' kurulmadan simulasyon senaryolari ve moduler pencere baslatici calistirilamaz."
+    echo ""
+
+    if ! command -v apt-get >/dev/null 2>&1; then
+        err "apt-get bulunamadi. Lutfen dagitiminizin paket yoneticisi ile 'xterm' paketini manuel kurun."
+        return 1
+    fi
+
+    if confirm_yn "Zorunlu 'xterm' paketini simdi kurmak ister misiniz? (sudo apt install -y xterm)" "e"; then
+        sudo apt update && sudo apt install -y xterm
+        if has_xterm; then
+            ok "'xterm' basariyla kuruldu!"
+            return 0
+        else
+            err "'xterm' kurulumu tamamlanamadi!"
+            return 1
+        fi
+    else
+        err "'xterm' zorunludur; kurulum reddedildigi icin bu islem iptal edildi."
+        return 1
+    fi
+}
+
+# xterm (ZORUNLU) ve DISPLAY/Wayland on kontrolu
 check_gui_ready() {
-    local ok_flag=0
-    if ! command -v xterm >/dev/null 2>&1; then
-        err "xterm kurulu degil! Menuden [3] Paket Kurulumu ile 'xterm' kurabilirsiniz."
-        ok_flag=1
-    fi
+    ensure_xterm_required || return 1
+
     if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
-        warn "DISPLAY ve WAYLAND_DISPLAY tanimli degil. WSLg/X11 pencere acilamayabilir."
+        err "Grafik ortami (DISPLAY / WAYLAND_DISPLAY) bulunamadi!"
+        if [ "$IS_WSL" -eq 1 ]; then
+            tip "WSL2'de WSLg acik olmalidir. Windows PowerShell'de 'wsl --update' yapip WSL'i yeniden baslatin."
+        else
+            tip "Gercek Linux'ta masaustu oturumu icinden calistirin veya SSH kullaniyorsaniz 'ssh -X' / 'export DISPLAY=:0' ayarlayin."
+        fi
+        return 1
     fi
-    return $ok_flag
+    return 0
 }
 
 # Yeni bir xterm penceresinde komut baslatir ve PID'i global degiskenlere kaydeder
@@ -338,70 +534,81 @@ check_and_install_pkgs() {
 }
 
 # ==============================================================================
-# [1] SISTEM, ROS 2, CUDA & WSLg SAGLIK KONTROLU
+# [1] SISTEM, PLATFORM, XTERM, GPU/CUDA & ROS 2 SAGLIK KONTROLU
 # ==============================================================================
 action_health_check() {
     prepare_env
-    section "1. Sistem & WSL2 Bilgileri"
-    if [ -f /etc/os-release ]; then
-        # shellcheck disable=SC1091
-        . /etc/os-release
-        echo "  OS              : ${PRETTY_NAME:-Bilinmiyor}"
-    fi
-    echo "  WSL Distro      : ${WSL_DISTRO_NAME:-WSL disi / tespit edilemedi}"
-    echo "  DISPLAY         : ${DISPLAY:-<tanimsiz>}"
-    echo "  WAYLAND_DISPLAY : ${WAYLAND_DISPLAY:-<tanimsiz>}"
-    echo "  XTerm           : $(command -v xterm >/dev/null 2>&1 && echo 'Kurulu' || echo 'EKSIK')"
-
-    section "2. GPU & CUDA Durumu"
-    if command -v nvidia-smi >/dev/null 2>&1; then
-        local gpu_info
-        gpu_info="$(nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>/dev/null)"
-        if [ -n "$gpu_info" ]; then
-            ok "NVIDIA GPU      : $gpu_info"
-        else
-            warn "nvidia-smi bulundu ancak GPU bilgisi okunamadi."
-        fi
+    section "1. Sistem, Platform & Ekran Bilgileri"
+    echo "  OS              : ${OS_PRETTY} (codename: ${OS_CODENAME})"
+    echo "  Platform        : ${PLATFORM_LABEL}"
+    echo "  Ekran Sunucusu  : ${DISPLAY_SERVER}"
+    if has_xterm; then
+        ok "XTerm (Zorunlu) : Kurulu ($(command -v xterm))"
     else
-        err "nvidia-smi bulunamadi (WSL NVIDIA surucu koprusu eksik olabilir)."
+        err "XTerm (Zorunlu) : EKSIK! Simulasyon pencereleri icin 'xterm' kurulmasi ZORUNLUDUR."
     fi
 
-    if command -v nvcc >/dev/null 2>&1; then
+    section "2. GPU, Grafik & CUDA Durumu (CUDA Opsiyoneldir)"
+    if [ "$HAS_NVIDIA_SMI" -eq 1 ]; then
+        local gpu_info
+        gpu_info="$(nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>/dev/null | head -n 1)"
+        ok "NVIDIA GPU      : $gpu_info"
+    elif [ "$HAS_NVIDIA_GPU" -eq 1 ]; then
+        warn "NVIDIA GPU      : Donanim tespit edildi ancak nvidia-smi calismiyor (Linux NVIDIA surucusu eksik olabilir)."
+    else
+        info "GPU Modu        : ${GPU_SUMMARY} (CUDA zorunlu degil; Gazebo/ROS 2 CPU veya dahili GPU ile calisir)"
+    fi
+
+    if [ "$HAS_CUDA" -eq 1 ] && command -v nvcc >/dev/null 2>&1; then
         local nvcc_ver
         nvcc_ver="$(nvcc --version | grep -E 'release' | sed 's/^.*release /CUDA /')"
         ok "CUDA Toolkit    : $nvcc_ver ($(command -v nvcc))"
+    elif [ "$HAS_NVIDIA_GPU" -eq 1 ]; then
+        warn "CUDA Toolkit    : Kurulu degil (NVIDIA kartiniz var; isterseniz [2] menusu ile kurabilirsiniz)."
     else
-        warn "nvcc bulunamadi (CUDA Toolkit kurulu degil veya PATH'te degil)."
+        info "CUDA Toolkit    : Kurulu degil / gerekmiyor (CUDA olmayan sistem modu aktif)."
     fi
 
     if command -v glxinfo >/dev/null 2>&1; then
         local renderer
         renderer="$(glxinfo -B 2>/dev/null | grep -E 'OpenGL renderer' | cut -d: -f2- | xargs)"
-        [ -n "$renderer" ] && info "OpenGL Renderer : $renderer"
+        if [ -n "$renderer" ]; then
+            if echo "$renderer" | grep -qi "llvmpipe"; then
+                warn "OpenGL Renderer : $renderer (Yazilim/CPU render - calisir ama agir dunyalarda yavas olabilir)"
+            else
+                ok "OpenGL Renderer : $renderer"
+            fi
+        fi
+    else
+        info "OpenGL Testi    : glxinfo yok (isterseniz [2 -> 3] ile mesa-utils kurup test edebilirsiniz)"
     fi
 
-    section "3. ROS 2 Humble & Paket Durumu"
+    section "3. ROS 2 (${ROS_DISTRO_NAME}) & Paket Durumu"
     if [ -f "$ROS_SETUP" ]; then
-        ok "ROS 2 Setup     : $ROS_SETUP (Distro: ${ROS_DISTRO:-humble})"
+        ok "ROS 2 Setup     : $ROS_SETUP (Distro: ${ROS_DISTRO:-$ROS_DISTRO_NAME})"
     else
-        err "ROS 2 Humble kurulu degil ($ROS_SETUP yok)."
+        err "ROS 2 (${ROS_DISTRO_NAME}) kurulu degil ($ROS_SETUP yok)."
     fi
     echo "  RMW             : ${RMW_IMPLEMENTATION}"
     echo "  TB3 Model       : ${TURTLEBOT3_MODEL}"
 
     local check_list=(
-        "ros-humble-desktop"
-        "ros-humble-rmw-cyclonedds-cpp"
-        "ros-humble-gazebo-ros-pkgs"
-        "ros-humble-turtlebot3-simulations"
-        "ros-humble-cartographer-ros"
-        "ros-humble-slam-toolbox"
-        "ros-humble-navigation2"
-        "ros-humble-turtlebot3-navigation2"
-        "ros-humble-rqt-robot-steering"
-        "ros-humble-teleop-twist-keyboard"
-        "ros-humble-ros-gz-sim"
+        "xterm"
+        "ros-${ROS_DISTRO_NAME}-desktop"
+        "ros-${ROS_DISTRO_NAME}-rmw-cyclonedds-cpp"
+        "ros-${ROS_DISTRO_NAME}-turtlebot3-simulations"
+        "ros-${ROS_DISTRO_NAME}-cartographer-ros"
+        "ros-${ROS_DISTRO_NAME}-slam-toolbox"
+        "ros-${ROS_DISTRO_NAME}-navigation2"
+        "ros-${ROS_DISTRO_NAME}-turtlebot3-navigation2"
+        "ros-${ROS_DISTRO_NAME}-rqt-robot-steering"
+        "ros-${ROS_DISTRO_NAME}-teleop-twist-keyboard"
+        "ros-${ROS_DISTRO_NAME}-ros-gz-sim"
     )
+    if [ "$ROS_DISTRO_NAME" = "humble" ] || [ "$ROS_DISTRO_NAME" = "foxy" ]; then
+        check_list+=("ros-${ROS_DISTRO_NAME}-gazebo-ros-pkgs")
+    fi
+
     for p in "${check_list[@]}"; do
         if dpkg -s "$p" >/dev/null 2>&1; then
             echo -e "  ${C_GREEN}[+]${C_RESET} $p"
@@ -413,49 +620,60 @@ action_health_check() {
     section "4. Workspace, Haritalar & Mevcut Scriptler"
     if [ -d "${ROS2_WS_DIR}/src" ]; then
         ok "Workspace       : ${ROS2_WS_DIR}"
-        echo "  src paketleri   : $(ls -1 "${ROS2_WS_DIR}/src" 2>/dev/null | tr '\n' ' ')"
+        echo "  src paketleri   : $(ls -1 "${ROS2_WS_DIR}/src" 2>/dev/null | tr '\n' ' ' || echo '(bos)')"
         if [ -f "${ROS2_WS_DIR}/install/setup.bash" ]; then
             ok "Derleme durumu  : install/setup.bash mevcut"
         else
             warn "Derleme durumu  : install/setup.bash yok (colcon build gerekli)"
         fi
     else
-        warn "Workspace bulunamadi: ${ROS2_WS_DIR}"
+        info "Workspace       : Henuz olusturulmamis (${ROS2_WS_DIR} - [4] menusunden olusturabilirsiniz)"
     fi
 
     if [ -d "$MAPS_DIR" ]; then
         ok "Harita klasoru  : $MAPS_DIR"
         ls -1 "$MAPS_DIR" | sed 's/^/   - /'
     else
-        warn "Harita klasoru yok: $MAPS_DIR"
+        info "Harita klasoru  : Henuz yok (${MAPS_DIR} - ilk SLAM harita kaydinda otomatik olusturulur)"
     fi
 
-    echo "  Mevcut .sh dosyalari (dokunulmadan korunuyor):"
+    local found_legacy=0
     for f in sim_baslat.sh slam_baslat.sh nav2_baslat.sh devriye_baslat.sh; do
         if [ -f "${HOME}/${f}" ]; then
+            [ "$found_legacy" -eq 0 ] && echo "  Mevcut .sh dosyalari (dokunulmadan korunuyor):"
             echo "   - ~/${f}"
+            found_legacy=1
         fi
     done
 
     echo ""
-    tip "Eksik/hata goruyorsaniz: GPU/CUDA icin [2], ROS 2 paketleri icin [3], ~/ros2_ws icin [4] menulerini kullanin."
-    tip "Her sey [OK] ise dogrudan [5] Temel Simulasyon, [6] SLAM veya [7] Nav2 baslatabilirsiniz."
+    if ! has_xterm; then
+        err "ONCELIKLI ADIM: 'xterm' zorunludur! [3 -> 0] ile hemen kurun."
+    fi
+    tip "Eksik paketler icin [3], GPU/OpenGL/XTerm testi icin [2], ~/ros2_ws icin [4] menulerini kullanin."
+    tip "CUDA olmasa bile [5] Temel Simulasyon, [6] SLAM ve [7] Nav2 sorunsuz calisir."
 }
 
 # ==============================================================================
-# [2] CUDA & WSL2 GPU ORTAMI HAZIRLAMA / KONTROL
+# [2] GPU, CUDA & GRAFIK / XTERM HAZIRLAMA VE TEST
 # ==============================================================================
 action_cuda_setup() {
     while true; do
+        prepare_env
         clear
-        section "CUDA & WSL2 GPU Hazirlama Menusu"
-        tip "WSL2'de ekran karti surucusu Windows'tan gelir; WSL icine sadece 'cuda-toolkit' kurulur (asla linux-nvidia-driver kurmayin)."
-        tip "Gazebo/RViz2 yavas aciliyorsa [3] ile OpenGL renderer'in 'D3D12 (NVIDIA ...)' oldugunu dogrulayin."
+        section "GPU, CUDA & Grafik / XTerm Hazirlama Menusu"
+        echo -e "  ${C_GRAY}Algilanan: Platform=${PLATFORM_LABEL} | GPU=${GPU_SHORT} | XTerm=$(has_xterm && echo 'OK' || echo 'EKSIK!')${C_RESET}"
+        if [ "$IS_WSL" -eq 1 ]; then
+            tip "WSL2 Modu: NVIDIA surucusu Windows'tan gelir; WSL icine sadece 'cuda-toolkit' kurulur (linux-nvidia-driver kurmayin)."
+        else
+            tip "Gercek Linux Modu: WSL/D3D12 degiskenleri kullanilmaz. Intel/AMD/NVIDIA veya CPU/Mesa ile dogrudan calisir."
+        fi
+        tip "CUDA opsiyoneldir; ancak 'xterm' pencereleri ZORUNLUDUR. [3] ile OpenGL ve XTerm pencere testi yapabilirsiniz."
         echo ""
-        echo "  1) NVIDIA GPU (nvidia-smi) & CUDA (nvcc) ayrintili durumunu goster"
-        echo "  2) CUDA Toolkit kurulumunu kontrol et / eksikse kur (WSL-Ubuntu 22.04)"
-        echo "  3) WSL2 OpenGL / D3D12 (NVIDIA GPU hizlandirma) test et"
-        echo "  4) Mevcut oturum icin CUDA + WSLg ortam degiskenlerini yazdir"
+        echo "  1) GPU, Surucu & CUDA Durumunu Goster (NVIDIA / Intel / AMD / CPU)"
+        echo "  2) CUDA Toolkit Kurulumu (Sadece NVIDIA GPU varsa - WSL2 & Gercek Linux uyumlu)"
+        echo "  3) Grafik (OpenGL) & Zorunlu XTerm Pencere Testi"
+        echo "  4) Aktif Platform Ortam Degiskenlerini Yazdir"
         echo "  0) Ana menuye don"
         echo ""
         read -r -p "Seciminiz: " sub
@@ -464,24 +682,47 @@ action_cuda_setup() {
             1)
                 prepare_env
                 echo ""
-                if command -v nvidia-smi >/dev/null 2>&1; then
+                echo "Platform : ${PLATFORM_LABEL}"
+                echo "Ekran    : ${DISPLAY_SERVER}"
+                echo ""
+                if [ "$HAS_NVIDIA_SMI" -eq 1 ]; then
                     nvidia-smi
                 else
-                    err "nvidia-smi bulunamadi!"
+                    info "nvidia-smi aktif degil (NVIDIA surucusu yok veya CUDA'siz sistem)."
+                    if command -v lspci >/dev/null 2>&1; then
+                        echo "PCI Ekran Karti Bilgisi:"
+                        lspci | grep -iE 'vga|3d|display' | sed 's/^/  /' || echo "  (PCI GPU bulunamadi)"
+                    fi
                 fi
                 echo ""
-                if command -v nvcc >/dev/null 2>&1; then
+                if [ "$HAS_CUDA" -eq 1 ] && command -v nvcc >/dev/null 2>&1; then
                     nvcc --version
+                    ls -ld /usr/local/cuda* 2>/dev/null || true
                 else
-                    warn "nvcc bulunamadi."
+                    info "CUDA (nvcc) kurulu degil. ROS 2, Gazebo, SLAM ve Nav2 CUDA olmadan da calisir."
                 fi
-                echo ""
-                ls -ld /usr/local/cuda* 2>/dev/null || warn "/usr/local/cuda* dizini yok."
                 pause_screen
                 ;;
             2)
                 prepare_env
-                if command -v nvcc >/dev/null 2>&1; then
+                echo ""
+                if [ "$HAS_NVIDIA_GPU" -eq 0 ]; then
+                    warn "Bu sistemde NVIDIA GPU tespit edilmedi (${GPU_SUMMARY})."
+                    tip "CUDA sadece NVIDIA ekran kartlarinda calisir. Intel, AMD veya sadece CPU sistemlerde kurmaniza gerek yoktur."
+                    if ! confirm_yn "Yine de manuel olarak devam etmek ister misiniz?" "n"; then
+                        pause_screen
+                        continue
+                    fi
+                fi
+
+                if [ "$IS_WSL" -eq 0 ] && [ "$HAS_NVIDIA_SMI" -eq 0 ] && [ "$HAS_NVIDIA_GPU" -eq 1 ]; then
+                    warn "Gercek Linux'ta NVIDIA kart bulundu ancak surucu (nvidia-smi) aktif degil!"
+                    tip "Once NVIDIA Linux surucusunu kurup bilgisayari yeniden baslatmaniz onerilir:"
+                    echo "   sudo apt update && sudo apt install -y ubuntu-drivers-common && sudo ubuntu-drivers autoinstall"
+                    echo ""
+                fi
+
+                if [ "$HAS_CUDA" -eq 1 ] && command -v nvcc >/dev/null 2>&1; then
                     ok "CUDA Toolkit zaten kurulu: $(nvcc --version | grep release)"
                     if ! confirm_yn "Yine de CUDA deposu/paket guncellemesini kontrol etmek ister misiniz?" "n"; then
                         pause_screen
@@ -489,21 +730,23 @@ action_cuda_setup() {
                     fi
                 fi
 
-                echo ""
-                info "WSL Ubuntu 22.04 icin CUDA Toolkit kurulumu (NVIDIA surucusu Windows host'tan gelir; sadece cuda-toolkit kurulur)."
-                if [ -f "${HOME}/cuda-keyring_1.1-1_all.deb" ]; then
-                    ok "Mevcut keyring dosyasi bulundu: ~/cuda-keyring_1.1-1_all.deb"
-                else
-                    warn "~/cuda-keyring_1.1-1_all.deb bulunamadi, gerekirse indirilecek."
+                local cuda_repo_slug="wsl-ubuntu"
+                if [ "$IS_WSL" -eq 0 ]; then
+                    case "$OS_CODENAME" in
+                        noble) cuda_repo_slug="ubuntu2404" ;;
+                        *)     cuda_repo_slug="ubuntu2204" ;;
+                    esac
                 fi
+                local cuda_keyring_url="https://developer.download.nvidia.com/compute/cuda/repos/${cuda_repo_slug}/x86_64/cuda-keyring_1.1-1_all.deb"
 
+                info "Secilen CUDA deposu (${PLATFORM_LABEL}): ${cuda_repo_slug}"
+                echo "  URL: ${cuda_keyring_url}"
                 if confirm_yn "CUDA apt keyring kontrolu ve 'cuda-toolkit' kurulumunu baslatmak ister misiniz?" "n"; then
                     if ! dpkg -s cuda-keyring >/dev/null 2>&1; then
-                        if [ -f "${HOME}/cuda-keyring_1.1-1_all.deb" ]; then
+                        if [ "$IS_WSL" -eq 1 ] && [ -f "${HOME}/cuda-keyring_1.1-1_all.deb" ]; then
                             sudo dpkg -i "${HOME}/cuda-keyring_1.1-1_all.deb"
                         else
-                            wget -O /tmp/cuda-keyring_1.1-1_all.deb \
-                                https://developer.download.nvidia.com/compute/cuda/repos/wsl-ubuntu/x86_64/cuda-keyring_1.1-1_all.deb \
+                            curl -fsSL "$cuda_keyring_url" -o /tmp/cuda-keyring_1.1-1_all.deb \
                                 && sudo dpkg -i /tmp/cuda-keyring_1.1-1_all.deb
                         fi
                     else
@@ -518,28 +761,55 @@ action_cuda_setup() {
             3)
                 prepare_env
                 echo ""
+                section "A) OpenGL / Grafik Testi"
                 if ! command -v glxinfo >/dev/null 2>&1; then
                     warn "glxinfo (mesa-utils) kurulu degil."
                     if confirm_yn "mesa-utils paketini kurup OpenGL testi yapmak ister misiniz?" "e"; then
                         sudo apt update && sudo apt install -y mesa-utils
-                    else
-                        pause_screen
-                        continue
                     fi
                 fi
-                info "MESA_D3D12_DEFAULT_ADAPTER_NAME=${MESA_D3D12_DEFAULT_ADAPTER_NAME} ile OpenGL bilgisi:"
-                glxinfo -B 2>/dev/null | grep -E "OpenGL vendor|OpenGL renderer|OpenGL version|direct rendering" || warn "glxinfo cikti uretemedi (DISPLAY kontrol edin)."
+                if command -v glxinfo >/dev/null 2>&1; then
+                    local gl_out
+                    gl_out="$(glxinfo -B 2>/dev/null | grep -E 'OpenGL vendor|OpenGL renderer|OpenGL version|direct rendering')"
+                    if [ -n "$gl_out" ]; then
+                        echo "$gl_out"
+                        if echo "$gl_out" | grep -qi "llvmpipe"; then
+                            tip "Yazilim render (llvmpipe) kullaniliyor: Gazebo acilir ama buyuk haritalarda FPS dusuk olabilir."
+                        else
+                            ok "Donanim hizlandirmali OpenGL aktif!"
+                        fi
+                    else
+                        warn "glxinfo cikti uretemedi (DISPLAY/X11 baglantisini kontrol edin)."
+                    fi
+                fi
+
+                echo ""
+                section "B) Zorunlu XTerm Pencere Testi"
+                if check_gui_ready; then
+                    if confirm_yn "2 saniyelik bir test 'xterm' penceresi acip X11/WSLg goruntusunu dogrulamak ister misiniz?" "e"; then
+                        if xterm -fa 'Monospace' -fs 11 -T "XTerm Test" -geometry 60x10+100+100 \
+                            -e bash -c "echo 'XTerm ve grafik ortami basariyla calisiyor!'; echo 'Platform: ${PLATFORM_LABEL}'; sleep 2" >/dev/null 2>&1; then
+                            ok "XTerm pencere testi BASARILI!"
+                        else
+                            err "XTerm penceresi acilamadi! DISPLAY=${DISPLAY:-<bos>} ayarini kontrol edin."
+                        fi
+                    fi
+                fi
                 pause_screen
                 ;;
             4)
                 prepare_env
                 echo ""
-                info "Aktif ortam degiskenleri (mevcut .bashrc degistirilmeden uygulanir):"
-                echo "  PATH (CUDA)                     : $(echo "$PATH" | tr ':' '\n' | grep cuda | head -n 1)"
+                info "Aktif ortam degiskenleri (${PLATFORM_LABEL} - mevcut .bashrc degistirilmez):"
+                echo "  PLATFORM                        : ${PLATFORM_LABEL}"
+                echo "  GPU / CUDA                      : ${GPU_SUMMARY} (HAS_CUDA=${HAS_CUDA})"
+                echo "  ROS_DISTRO                      : ${ROS_DISTRO_NAME}"
+                echo "  DISPLAY / WAYLAND               : ${DISPLAY:-<bos>} / ${WAYLAND_DISPLAY:-<bos>}"
+                echo "  PATH (CUDA)                     : $(echo "$PATH" | tr ':' '\n' | grep cuda | head -n 1 || echo '<yok - CUDA pasif>')"
                 echo "  LD_LIBRARY_PATH                 : ${LD_LIBRARY_PATH:-<bos>}"
-                echo "  MESA_D3D12_DEFAULT_ADAPTER_NAME : ${MESA_D3D12_DEFAULT_ADAPTER_NAME}"
-                echo "  QT_QPA_PLATFORM                 : ${QT_QPA_PLATFORM}"
-                echo "  GDK_BACKEND                     : ${GDK_BACKEND}"
+                echo "  MESA_D3D12_DEFAULT_ADAPTER_NAME : ${MESA_D3D12_DEFAULT_ADAPTER_NAME:-<tanimsiz - Native/Non-NVIDIA>}"
+                echo "  QT_QPA_PLATFORM                 : ${QT_QPA_PLATFORM:-<sistem varsayilani>}"
+                echo "  GDK_BACKEND                     : ${GDK_BACKEND:-<sistem varsayilani>}"
                 echo "  RMW_IMPLEMENTATION              : ${RMW_IMPLEMENTATION}"
                 echo "  TURTLEBOT3_MODEL                : ${TURTLEBOT3_MODEL}"
                 pause_screen
@@ -551,89 +821,111 @@ action_cuda_setup() {
 }
 
 # ==============================================================================
-# [3] ROS 2 HUMBLE & SIMULASYON PAKETLERI KURULUMU
+# [3] ROS 2 & SIMULASYON PAKETLERI KURULUMU (GLOBAL: LINUX + WSL2 + ZORUNLU XTERM)
 # ==============================================================================
 action_ros2_install() {
     while true; do
+        prepare_env
         clear
-        section "ROS 2 Humble & Paket Kurulum Menusu"
-        tip "Ilk kurulum sirasi: Once [1] ROS 2 Humble temel kurulumu, sonra ihtiyaca gore [2-5] veya hepsi icin [6]."
-        tip "Bu menu mevcut kurulu paketlere dokunmaz; sadece eksik olanlari bulur ve kurmadan once onay ister."
+        section "ROS 2 (${ROS_DISTRO_NAME}) & Paket Kurulum Menusu (${PLATFORM_LABEL})"
+        tip "ZORUNLU: 'xterm' olmadan simulasyon pencereleri acilmaz. Eksikse once [0] ile kurun."
+        tip "Ilk kurulum sirasi: [0] XTerm -> [1] ROS 2 (${ROS_DISTRO_NAME}) Temel -> [2-5] veya hepsi icin [6]."
+        tip "CUDA gerekmez: Bu paketlerin tamami gercek Linux (CPU/Intel/AMD/NVIDIA) ve WSL2'de ayni sekilde calisir."
         echo ""
-        echo "  1) ROS 2 Humble Temel Kurulum (depo + ros-humble-desktop + ros-dev-tools)"
-        echo "  2) Temel Gazebo + TurtleBot3 + RQt + Teleop Paketleri"
+        echo -e "  0) ${C_YELLOW}[ZORUNLU]${C_RESET} XTerm Kurulumu / Kontrolu (Durum: $(has_xterm && echo 'Kurulu' || echo 'EKSIK!'))"
+        echo "  1) ROS 2 (${ROS_DISTRO_NAME}) Temel Kurulum (depo + ros-${ROS_DISTRO_NAME}-desktop + ros-dev-tools)"
+        echo "  2) Temel Gazebo + TurtleBot3 + RQt + Teleop + XTerm Paketleri"
         echo "  3) SLAM Paketleri (Cartographer + SLAM Toolbox)"
         echo "  4) Nav2 Navigasyon Paketleri (navigation2 + nav2-bringup + turtlebot3-navigation2)"
-        echo "  5) Gazebo Ignition / Gz Sim Koprusu (ros-humble-ros-gz*)"
-        echo "  6) TUM gruplari sirayla kontrol et ve eksikleri kur"
-        echo "  0) Ana menuye don"
+        echo "  5) Gazebo Ignition / Gz Sim Koprusu (ros-${ROS_DISTRO_NAME}-ros-gz*)"
+        echo "  6) TUM gruplari (XTerm dahil) sirayla kontrol et ve eksikleri kur"
+        echo "  7) Eksik klasorleri hazirla (~/ros2_ws/src ve ~/haritalar)"
+        echo "  00 / q) Ana menuye don"
         echo ""
-        read -r -p "Seciminiz: " sub
+        read -r -p "Seciminiz [0-7, q=geri]: " sub
 
         local BASE_PKGS=(
             "xterm"
-            "ros-humble-rmw-cyclonedds-cpp"
-            "ros-humble-gazebo-ros-pkgs"
-            "ros-humble-turtlebot3"
-            "ros-humble-turtlebot3-msgs"
-            "ros-humble-turtlebot3-simulations"
-            "ros-humble-rqt-robot-steering"
-            "ros-humble-teleop-twist-keyboard"
+            "mesa-utils"
+            "ros-${ROS_DISTRO_NAME}-rmw-cyclonedds-cpp"
+            "ros-${ROS_DISTRO_NAME}-turtlebot3"
+            "ros-${ROS_DISTRO_NAME}-turtlebot3-msgs"
+            "ros-${ROS_DISTRO_NAME}-turtlebot3-simulations"
+            "ros-${ROS_DISTRO_NAME}-rqt-robot-steering"
+            "ros-${ROS_DISTRO_NAME}-teleop-twist-keyboard"
         )
+        if [ "$ROS_DISTRO_NAME" = "humble" ] || [ "$ROS_DISTRO_NAME" = "foxy" ]; then
+            BASE_PKGS+=("ros-${ROS_DISTRO_NAME}-gazebo-ros-pkgs")
+        fi
+
         local SLAM_PKGS=(
-            "ros-humble-cartographer"
-            "ros-humble-cartographer-ros"
-            "ros-humble-turtlebot3-cartographer"
-            "ros-humble-slam-toolbox"
+            "ros-${ROS_DISTRO_NAME}-cartographer"
+            "ros-${ROS_DISTRO_NAME}-cartographer-ros"
+            "ros-${ROS_DISTRO_NAME}-turtlebot3-cartographer"
+            "ros-${ROS_DISTRO_NAME}-slam-toolbox"
         )
         local NAV2_PKGS=(
-            "ros-humble-navigation2"
-            "ros-humble-nav2-bringup"
-            "ros-humble-turtlebot3-navigation2"
-            "ros-humble-nav2-simple-commander"
+            "ros-${ROS_DISTRO_NAME}-navigation2"
+            "ros-${ROS_DISTRO_NAME}-nav2-bringup"
+            "ros-${ROS_DISTRO_NAME}-turtlebot3-navigation2"
+            "ros-${ROS_DISTRO_NAME}-nav2-simple-commander"
         )
         local GZ_PKGS=(
-            "ros-humble-ros-gz"
-            "ros-humble-ros-gz-sim"
-            "ros-humble-ros-gz-bridge"
+            "ros-${ROS_DISTRO_NAME}-ros-gz"
+            "ros-${ROS_DISTRO_NAME}-ros-gz-sim"
+            "ros-${ROS_DISTRO_NAME}-ros-gz-bridge"
         )
 
         case "$sub" in
+            0)
+                if has_xterm; then
+                    ok "Zorunlu 'xterm' zaten kurulu ($(command -v xterm))."
+                else
+                    ensure_xterm_required || true
+                fi
+                pause_screen
+                ;;
             1)
                 if [ -f "$ROS_SETUP" ]; then
-                    ok "ROS 2 Humble zaten kurulu ($ROS_SETUP)."
+                    ok "ROS 2 (${ROS_DISTRO_NAME}) zaten kurulu ($ROS_SETUP)."
                 else
-                    warn "ROS 2 Humble bulunamadi."
-                    if confirm_yn "ROS 2 Humble deposunu ekleyip ros-humble-desktop kurmak ister misiniz?" "e"; then
+                    warn "ROS 2 (${ROS_DISTRO_NAME}) bulunamadi."
+                    if confirm_yn "ROS 2 (${ROS_DISTRO_NAME}) deposunu ekleyip ros-${ROS_DISTRO_NAME}-desktop ve xterm kurmak ister misiniz?" "e"; then
                         sudo apt update
-                        sudo apt install -y locales software-properties-common curl
+                        sudo apt install -y locales software-properties-common curl xterm
                         sudo locale-gen en_US en_US.UTF-8
                         sudo update-locale LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8
                         export LANG=en_US.UTF-8
                         sudo add-apt-repository universe -y
                         sudo curl -sSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
                             -o /usr/share/keyrings/ros-archive-keyring.gpg
-                        echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu $(. /etc/os-release && echo "$UBUNTU_CODENAME") main" \
+                        echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu ${OS_CODENAME} main" \
                             | sudo tee /etc/apt/sources.list.d/ros2.list > /dev/null
                         sudo apt update
-                        sudo apt install -y ros-humble-desktop ros-dev-tools
-                        ok "ROS 2 Humble temel kurulumu tamamlandi."
+                        sudo apt install -y "ros-${ROS_DISTRO_NAME}-desktop" ros-dev-tools python3-colcon-common-extensions
+                        ok "ROS 2 (${ROS_DISTRO_NAME}) temel kurulumu tamamlandi."
                     fi
                 fi
                 pause_screen
                 ;;
-            2) check_and_install_pkgs "Temel Simulasyon" "${BASE_PKGS[@]}"; pause_screen ;;
+            2) check_and_install_pkgs "Temel Simulasyon (+XTerm)" "${BASE_PKGS[@]}"; pause_screen ;;
             3) check_and_install_pkgs "SLAM (Cartographer & Toolbox)" "${SLAM_PKGS[@]}"; pause_screen ;;
             4) check_and_install_pkgs "Nav2 Navigasyon" "${NAV2_PKGS[@]}"; pause_screen ;;
             5) check_and_install_pkgs "ROS-Gz (Ignition/Gz Sim)" "${GZ_PKGS[@]}"; pause_screen ;;
             6)
-                check_and_install_pkgs "Temel Simulasyon" "${BASE_PKGS[@]}"
+                ensure_xterm_required || true
+                check_and_install_pkgs "Temel Simulasyon (+XTerm)" "${BASE_PKGS[@]}"
                 check_and_install_pkgs "SLAM (Cartographer & Toolbox)" "${SLAM_PKGS[@]}"
                 check_and_install_pkgs "Nav2 Navigasyon" "${NAV2_PKGS[@]}"
                 check_and_install_pkgs "ROS-Gz (Ignition/Gz Sim)" "${GZ_PKGS[@]}"
                 pause_screen
                 ;;
-            0) return 0 ;;
+            7)
+                mkdir -p "${ROS2_WS_DIR}/src" "$MAPS_DIR"
+                ok "Klasorler hazir: ${ROS2_WS_DIR}/src ve ${MAPS_DIR}"
+                pause_screen
+                ;;
+            00|q|Q|geri) return 0 ;;
             *) warn "Gecersiz secim."; sleep 1 ;;
         esac
     done
@@ -649,7 +941,18 @@ action_build_ws() {
     tip "Yeni paket eklediginizde veya C++ degistirdiginizde [1] veya [3] ile derleyip bu script icinden direkt calistirabilirsiniz."
     echo ""
     if [ ! -d "${ROS2_WS_DIR}/src" ]; then
-        err "${ROS2_WS_DIR}/src klasoru bulunamadi!"
+        warn "${ROS2_WS_DIR}/src klasoru henuz yok!"
+        if confirm_yn "Simdi bos workspace klasoru olusturulsun mu (${ROS2_WS_DIR}/src)?" "e"; then
+            mkdir -p "${ROS2_WS_DIR}/src"
+            ok "Olusturuldu: ${ROS2_WS_DIR}/src"
+        else
+            pause_screen
+            return 1
+        fi
+    fi
+
+    if ! command -v colcon >/dev/null 2>&1; then
+        err "'colcon' bulunamadi! [3 -> 1] veya 'sudo apt install python3-colcon-common-extensions' ile kurun."
         pause_screen
         return 1
     fi
@@ -897,14 +1200,21 @@ scenario_patrol() {
 
     if ! ros2 pkg list 2>/dev/null | grep -qx "engel_kacis"; then
         warn "'engel_kacis' paketi install icinde gorunmuyor!"
-        if confirm_yn "Simdi ~/ros2_ws icinde 'engel_kacis' paketini derlemek ister misiniz?" "e"; then
-            (cd "$ROS2_WS_DIR" && colcon build --packages-select engel_kacis) || {
-                err "Derleme basarisiz!"
+        if [ -d "${ROS2_WS_DIR}/src/engel_kacis" ]; then
+            if confirm_yn "Simdi ~/ros2_ws icinde 'engel_kacis' paketini derlemek ister misiniz?" "e"; then
+                (cd "$ROS2_WS_DIR" && colcon build --packages-select engel_kacis) || {
+                    err "Derleme basarisiz!"
+                    pause_screen
+                    return 1
+                }
+                prepare_env
+            else
                 pause_screen
                 return 1
-            }
-            prepare_env
+            fi
         else
+            err "${ROS2_WS_DIR}/src/engel_kacis bulunamadi (bu ozel bir kullanici paketidir)."
+            tip "Sifir bir Linux/WSL kurulumundaysaniz standart otonom navigasyon icin [7] Nav2 Navigasyon senaryosunu kullanabilirsiniz."
             pause_screen
             return 1
         fi
@@ -963,7 +1273,7 @@ action_modular_menu() {
         echo "  8) Sadece Otonom Devriye Python dugumu (engel_kacis / nav2_devriye)"
         echo "  9) [s] Aktif SLAM Haritasini Kaydet (map_saver_cli -> ~/haritalar/)"
         echo " 10) ROS 2 Topic / Node / TF Durumunu Goruntule (anlik kontrol)"
-        echo " 11) Yeni Hazir ROS 2 + CUDA Terminali Ac (xterm)"
+        echo " 11) Yeni Hazir ROS 2 Terminali Ac (xterm)"
         echo "  0) Ana menuye don"
         echo ""
         read -r -p "Seciminiz: " sub
@@ -1040,7 +1350,7 @@ action_modular_menu() {
                 ;;
             11)
                 check_gui_ready || { pause_screen; continue; }
-                launch_in_xterm "ROS 2 + CUDA Terminal" "100x28+120+120" "echo 'ROS 2 (${ROS_DISTRO_NAME}), CUDA ve ros2_ws ortami yuklendi.'; nvcc --version 2>/dev/null | grep release || true" >/dev/null
+                launch_in_xterm "ROS 2 Hazir Terminal (${ROS_DISTRO_NAME})" "100x28+120+120" "echo 'Platform: ${PLATFORM_LABEL} | ROS 2 (${ROS_DISTRO_NAME}) ortami yuklendi.'; [ '${HAS_CUDA}' -eq 1 ] && nvcc --version 2>/dev/null | grep release || echo 'Mod: CUDA olmadan / CPU-OpenGL'" >/dev/null
                 ok "Hazir terminal acildi."
                 sleep 1
                 ;;
@@ -1222,15 +1532,19 @@ action_exit() {
 show_main_menu() {
     clear
     echo -e "${C_BOLD}${C_CYAN}======================================================================${C_RESET}"
-    echo -e "${C_BOLD}${C_CYAN}       ROS 2 HUMBLE + CUDA + WSL2 SIMULASYON KONTROL MERKEZI          ${C_RESET}"
+    echo -e "${C_BOLD}${C_CYAN}     ROS 2 GLOBAL SIMULASYON KONTROL MERKEZI (LINUX / WSL2)           ${C_RESET}"
     echo -e "${C_BOLD}${C_CYAN}======================================================================${C_RESET}"
+    echo -e " ${C_GRAY}Platform:${C_RESET} ${C_CYAN}${PLATFORM_LABEL}${C_RESET} | ${C_GRAY}GPU:${C_RESET} ${C_YELLOW}${GPU_SHORT}${C_RESET} | ${C_GRAY}ROS:${C_RESET} ${C_GREEN}${ROS_DISTRO_NAME}${C_RESET}"
     echo -e " ${C_GRAY}Model:${C_RESET} ${C_YELLOW}${TB3_MODEL}${C_RESET} | ${C_GRAY}Dunya:${C_RESET} ${C_YELLOW}${GAZEBO_WORLD%.launch.py}${C_RESET} | ${C_GRAY}Harita:${C_RESET} ${C_YELLOW}$(basename "$ACTIVE_MAP")${C_RESET}"
+    if ! has_xterm; then
+        echo -e " ${C_RED}${C_BOLD}[UYARI] XTerm EKSIK (ZORUNLU)! Simulasyon icin [3 -> 0] ile kurun.${C_RESET}"
+    fi
     echo -e "${C_CYAN}----------------------------------------------------------------------${C_RESET}"
     echo -e " ${C_BOLD}${C_GREEN}[HAZIRLIK & KURULUM]${C_RESET}"
-    echo -e "   1) Sistem, ROS 2, CUDA & WSLg Saglik Kontrolu  ${C_GRAY}(Ilk adim: her sey hazir mi?)${C_RESET}"
-    echo -e "   2) CUDA & WSL2 GPU Ortami Hazirlama / Test     ${C_GRAY}(GPU/nvcc/OpenGL D3D12 kontrol)${C_RESET}"
-    echo -e "   3) ROS 2 Humble & Paket Kurulum / Tamamlama    ${C_GRAY}(Eksik apt paketlerini kur)${C_RESET}"
-    echo -e "   4) ROS 2 Workspace (~/ros2_ws) Derleme         ${C_GRAY}(Kod degisince colcon build)${C_RESET}"
+    echo -e "   1) Sistem, Platform, XTerm, GPU & ROS 2 Kontrolu ${C_GRAY}(Ilk adim: her sey hazir mi?)${C_RESET}"
+    echo -e "   2) GPU, CUDA & Grafik / XTerm Hazirlama & Test   ${C_GRAY}(OpenGL/XTerm testi; CUDA opsiyonel)${C_RESET}"
+    echo -e "   3) ROS 2 & Paket Kurulumu (Zorunlu XTerm dahil)  ${C_GRAY}(Eksik apt paketlerini kur)${C_RESET}"
+    echo -e "   4) ROS 2 Workspace (~/ros2_ws) Hazirla & Derle   ${C_GRAY}(Kod degisince colcon build)${C_RESET}"
     echo ""
     echo -e " ${C_BOLD}${C_BLUE}[HAZIR SIMULASYON SENARYOLARI]${C_RESET}"
     echo -e "   5) Temel Simulasyon   ${C_GRAY}(Gazebo + RViz2 + RQt/Teleop -> manuel surus & test)${C_RESET}"
@@ -1239,23 +1553,29 @@ show_main_menu() {
     echo -e "   8) Otonom Devriye     ${C_GRAY}(Gazebo + Nav2 + engel_kacis/nav2_devriye)${C_RESET}"
     echo ""
     echo -e " ${C_BOLD}${C_MAGENTA}[MANUEL KONTROL & YONETIM]${C_RESET}"
-    echo -e "   9) Tek Tek Moduler Bilesen Baslatici           ${C_GRAY}(Her modulu ayri baslat / [s] harita kaydet)${C_RESET}"
-    echo -e "  10) Simulasyon Ayarlari                         ${C_GRAY}(Model, dunya, harita, RMW degistir)${C_RESET}"
-    echo -e "  11) Aktif Surecleri Goruntule & Temizle         ${C_GRAY}(Takili Gazebo/ROS2 sureclerini kapat)${C_RESET}"
+    echo -e "   9) Tek Tek Moduler Bilesen Baslatici             ${C_GRAY}(Her modulu ayri baslat / [s] harita kaydet)${C_RESET}"
+    echo -e "  10) Simulasyon Ayarlari                           ${C_GRAY}(Model, dunya, harita, RMW degistir)${C_RESET}"
+    echo -e "  11) Aktif Surecleri Goruntule & Temizle           ${C_GRAY}(Takili Gazebo/ROS2 sureclerini kapat)${C_RESET}"
     echo "   0) Cikis"
     echo -e "${C_CYAN}----------------------------------------------------------------------${C_RESET}"
-    echo -e " ${C_MAGENTA}[HIZLI REHBER]${C_RESET} Ilk kurulum: 1 -> 2 -> 3 -> 4 | Yeni harita & Nav2: 10 (Dunya) -> 6 (SLAM + [s] Kaydet) -> 7 (Nav2)"
+    echo -e " ${C_MAGENTA}[HIZLI REHBER]${C_RESET} Ilk kurulum: 1 -> 3 (XTerm+ROS2) -> 2 (Test) | Harita & Nav2: 10 -> 6 ([s] Kaydet) -> 7"
     echo -e "${C_CYAN}======================================================================${C_RESET}"
 }
 
 # Komut satiri kisayolu: --check ile dogrudan saglik kontrolu
 if [[ "${1:-}" == "--check" ]]; then
     action_health_check
+    if ! has_xterm; then
+        exit 2
+    fi
     exit 0
 fi
 
 # Ana Dongu
 prepare_env
+if ! has_xterm; then
+    ensure_xterm_required || warn "Ana menu aciliyor ancak 'xterm' kurulana kadar GUI/simulasyon secenekleri engellenecektir."
+fi
 while true; do
     show_main_menu
     read -r -p "Hangi islemi yapmak istersiniz? [0-11]: " main_choice

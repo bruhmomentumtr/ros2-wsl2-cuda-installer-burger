@@ -1,34 +1,37 @@
-# ROS 2 Humble + CUDA + WSL2 Simülasyon Kontrol Merkezi (TurtleBot3 Burger)
+# ROS 2 Global Simülasyon Kontrol Merkezi (Linux & WSL2 — TurtleBot3)
 
-WSL2 (Ubuntu 22.04) üzerinde **ROS 2 Humble**, **NVIDIA CUDA / WSLg D3D12 GPU hızlandırma**, **Gazebo**, **RViz2**, **Cartographer / SLAM Toolbox**, **Nav2** ve **Otonom Devriye** simülasyonlarını tek bir interaktif bash arayüzünden kurmak, doğrulamak ve manuel/senaryo bazlı yönetmek için hazırlanmış kontrol merkezi.
+Hem **gerçek Linux (Native Ubuntu/Debian — X11 & Wayland)** hem de **Windows WSL2 (WSLg)** üzerinde; **NVIDIA CUDA olan veya olmayan (Intel/AMD/CPU-only)** tüm sistemlerde **ROS 2**, **Gazebo**, **RViz2**, **Cartographer / SLAM Toolbox**, **Nav2** ve **Otonom Devriye** simülasyonlarını tek bir interaktif bash arayüzünden kurmak, doğrulamak ve yönetmek için hazırlanmış global kontrol merkezi.
+
+> **Önemli Zorunluluk:** Çoklu simülasyon terminalleri ve pencere yönetimi için **`xterm` zorunludur**. Betik, `xterm` eksikse başlangıçta veya kurulum menüsünden (`3 -> 0`) otomatik kurulum teklif eder; `xterm` kurulmadan GUI/simülasyon pencereleri başlatılmaz.
 
 ## Özellikler
 
-- **Tek Dosya, Sıfır Bağımlılık Müdahalesi:** Mevcut `~/.bashrc` ve diğer `.sh` betiklerine dokunmadan oturum içi tüm ROS 2, Gazebo, CUDA ve WSLg ortam değişkenlerini (`RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`, `MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA`, `QT_QPA_PLATFORM=xcb`, `GDK_BACKEND=x11`) otomatik hazırlar.
-- **Sistem & Donanım Tanılama (`--check`):** Ubuntu/WSL2, `DISPLAY`/`WAYLAND_DISPLAY`, `nvidia-smi`, `nvcc`, OpenGL D3D12 renderer, kurulu ROS 2 paketleri, `~/ros2_ws` ve `~/haritalar` durumunu tek bakışta raporlar.
-- **Adım Adım Kurulum & Hazırlık:**
-  - CUDA Toolkit (WSL-Ubuntu 22.04) kontrol ve isteğe bağlı kurulum
-  - ROS 2 Humble temel kurulumu, Gazebo/TurtleBot3, SLAM (Cartographer & SLAM Toolbox), Nav2 ve `ros-gz` paket gruplarını eksikleri tespit edip onay alarak kurma
-  - `~/ros2_ws` workspace derleme (`colcon build`, `--symlink-install`, tek paket)
+- **Otomatik Platform & Donanım Algılama:**
+  - **Gerçek Linux (Native) vs WSL2:** WSL2'de `/usr/lib/wsl/lib` ve NVIDIA varsa `MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA` uygular; gerçek Linux'ta WSL/D3D12 değişkenlerini hiç kullanmaz, Wayland oturumunda Qt/Gazebo uyumluluğu için XWayland (`xcb`) ayarlar.
+  - **CUDA Opsiyoneldir:** NVIDIA GPU + CUDA varsa otomatik algılar ve PATH/LD_LIBRARY_PATH'e ekler; CUDA veya NVIDIA ekran kartı **olmayan** (Intel/AMD/CPU) bilgisayarlarda hata vermeden CPU/Mesa OpenGL modunda sorunsuz çalışır.
+  - **Dinamik ROS 2 Dağıtımı:** Kurulu ROS 2 sürümünü (`/opt/ros/*`) veya Ubuntu kod adına göre (`jammy` → `humble`, `noble` → `jazzy`, `focal` → `foxy`) doğru dağıtımı otomatik seçer.
+- **Tek Dosya, Sıfır Müdahale:** Mevcut `~/.bashrc` ve diğer `.sh` betiklerine dokunmadan tüm ortam değişkenlerini oturum bazlı hazırlar.
+- **Sistem, XTerm, GPU & ROS 2 Tanılama (`--check`):** Platform, ekran sunucusu (X11/Wayland/WSLg), zorunlu `xterm`, GPU/CUDA/OpenGL renderer, ROS 2 paketleri, `~/ros2_ws` ve `~/haritalar` durumunu tek bakışta raporlar.
+- **Adım Adım Kurulum & Test:**
+  - Zorunlu `xterm` kurulumu ve canlı `xterm` + OpenGL (`glxinfo`) pencere testi
+  - NVIDIA GPU varsa platforma uygun (`wsl-ubuntu` / `ubuntu2204` / `ubuntu2404`) CUDA Toolkit kurulumu; NVIDIA yoksa atlama uyarısı
+  - ROS 2 temel kurulumu, Gazebo/TurtleBot3, SLAM, Nav2 ve `ros-gz` paket gruplarını eksikleri bulup onay alarak kurma
+  - `~/ros2_ws` oluşturma ve derleme (`colcon build`, `--symlink-install`, tek paket)
 - **Hazır Simülasyon Senaryoları:**
   1. **Temel Simülasyon:** Gazebo + RViz2 + RQt Robot Steering veya Klavye Teleop
-  2. **SLAM Haritalama (`[s]` Kısayolu ile Anında Harita Kayıt):** Gazebo + Cartographer SLAM / SLAM Toolbox + RQt / Teleop; tarama sürerken SLAM'ı kapatmadan tek tuşla **`s`** ile haritayı `~/haritalar/` altına kaydedip doğrudan aktif Nav2 haritası olarak atayabilme
+  2. **SLAM Haritalama (`[s]` Kısayolu ile Canlı Harita Kayıt):** Gazebo + Cartographer SLAM / SLAM Toolbox + RQt / Teleop; tarama sürerken SLAM'ı kapatmadan tek tuşla **`s`** ile haritayı `~/haritalar/` altına kaydedip doğrudan aktif Nav2 haritası olarak atayabilme
   3. **Nav2 Otonom Navigasyon:** Gazebo + Nav2 + RViz2 (kayıtlı harita ve özel parametre `.yaml` ile)
   4. **Otonom Devriye:** Gazebo + Nav2 + `engel_kacis/nav2_devriye` Python düğümü
-- **Her Adımda Yerleşik `[IPUCU]` Rehberi:** Ana menüde, alt menülerde ve senaryo çalışırken hangi anda ne yapılması gerektiğini adım adım gösterir.
-- **Manuel / Modüler Bileşen Başlatıcı:** Gazebo, RViz2, RQt, Teleop, Cartographer, SLAM Toolbox, Nav2, `nav2_devriye`, **Harita Kaydet (`[9]` veya `[s]`)**, topic/node kontrolü ve hazır ROS 2 + CUDA `xterm` penceresini tek tek açabilme.
-- **Esnek Süreç Kontrolü:** Senaryoları çalıştırdıktan sonra SLAM'da `s` ile harita kaydedebilir, `k` / `Ctrl+C` ile temizce kapatıp ana menüye dönebilir veya `m` ile süreçleri açık bırakarak ana menüden ek işlemler yapabilirsiniz.
-- **Canlı Ayarlar:** TurtleBot3 modeli (`burger`, `waffle`, `waffle_pi`), Gazebo dünyası (`turtlebot3_world`, `turtlebot3_house`, `empty_world`, `dqn_stage1..4`), aktif harita/parametre dosyası, RMW ve bekleme süreleri menüden değiştirilebilir.
+- **Her Adımda Yerleşik `[IPUCU]` Rehberi:** Ana menüde, alt menülerde ve senaryolar çalışırken hangi anda ne yapılması gerektiğini adım adım gösterir.
+- **Manuel / Modüler Bileşen Başlatıcı:** Gazebo, RViz2, RQt, Teleop, Cartographer, SLAM Toolbox, Nav2, `nav2_devriye`, **Harita Kaydet (`[9]` veya `[s]`)**, topic/node kontrolü ve hazır ROS 2 `xterm` penceresini tek tek açabilme.
 
 ## Gereksinimler
 
-- Windows 10/11 + **WSL2 (Ubuntu 22.04 LTS)** ve WSLg etkin
-- Windows tarafında güncel NVIDIA ekran kartı sürücüsü (CUDA/WSL desteği için)
-- `bash`, `curl`, `sudo` (eksik apt paketleri kurulacaksa)
+- **İşletim Sistemi:** Gerçek Linux (Ubuntu 22.04 / 24.04 önerilir) **veya** Windows 10/11 + WSL2 (WSLg etkin)
+- **Zorunlu:** `xterm` (eksikse betik içinden otomatik kurulur) ve aktif bir grafik oturumu (`X11`, `Wayland` veya `WSLg`)
+- **Opsiyonel:** NVIDIA GPU + CUDA (yoksa Intel/AMD/CPU OpenGL ile çalışır)
 
 ## Kurulum ve Kullanım
-
-Repoyu klonlayıp betiğe çalıştırma izni verin:
 
 ```bash
 git clone https://github.com/bruhmomentumtr/ros2-wsl2-cuda-installer-burger.git
@@ -42,7 +45,7 @@ chmod +x ros2_merkez.sh
 ./ros2_merkez.sh
 ```
 
-Sadece hızlı sistem, GPU/CUDA ve ROS 2 sağlık kontrolü çalıştırmak için:
+Doğrudan hızlı sistem, XTerm, GPU/OpenGL ve ROS 2 sağlık kontrolü çalıştırmak için:
 
 ```bash
 ./ros2_merkez.sh --check
@@ -52,10 +55,10 @@ Sadece hızlı sistem, GPU/CUDA ve ROS 2 sağlık kontrolü çalıştırmak içi
 
 | Seçenek | Açıklama |
 | :---: | :--- |
-| `1` | Sistem, ROS 2, CUDA & WSLg Sağlık Kontrolü |
-| `2` | CUDA & WSL2 GPU Ortamı Hazırlama / OpenGL Testi |
-| `3` | ROS 2 Humble & Simülasyon Paketleri Kurulum / Eksik Tamamlama |
-| `4` | ROS 2 Workspace (`~/ros2_ws`) Derleme (`colcon build`) |
+| `1` | Sistem, Platform, XTerm (Zorunlu), GPU/CUDA & ROS 2 Sağlık Kontrolü |
+| `2` | GPU, CUDA (Opsiyonel) & Grafik (OpenGL) / XTerm Pencere Testi |
+| `3` | ROS 2 & Simülasyon Paketleri Kurulumu (`0` Zorunlu XTerm dahil) |
+| `4` | ROS 2 Workspace (`~/ros2_ws`) Hazırlama & Derleme (`colcon build`) |
 | `5` | Temel Simülasyon (Gazebo + RViz2 + RQt / Teleop) |
 | `6` | SLAM Haritalama (`[s]` kısayolu ile canlı harita kaydetme) |
 | `7` | Nav2 Otonom Navigasyon (Kayıtlı Harita + RViz2) |
@@ -66,15 +69,8 @@ Sadece hızlı sistem, GPU/CUDA ve ROS 2 sağlık kontrolü çalıştırmak içi
 
 ## Hızlı Akış Rehberi
 
-- **İlk kurulum / doğrulama:** `1` (Sağlık Kontrolü) → `2` (CUDA/OpenGL) → `3` (Eksik ROS 2 Paketleri) → `4` (`ros2_ws` Derleme)
+- **İlk kurulum / sıfır Linux veya WSL2 makine:** `1` (Sağlık Kontrolü) → `3` (`0` Zorunlu XTerm + `1` ROS 2 + `6` Tüm Paketler) → `2` (`3` OpenGL & XTerm Testi)
 - **Ayrı dünyada yeni harita çıkarıp Nav2 çalıştırma:**
   1. `10` (Ayarlar) → istediğin Gazebo dünyasını seç (örn. `turtlebot3_house`)
   2. `6` (SLAM Haritalama) → robotu gezdirip harita netleşince terminalde **`s`** tuşuna basarak haritayı kaydet ve aktif harita olarak onayla
   3. **`k`** ile SLAM'ı kapat → `7` (Nav2) ile yeni haritada `2D Pose Estimate` + `Nav2 Goal` vererek otonom sürüşü başlat
-
-## Varsayılan Dizin Beklentileri
-
-- ROS 2 Workspace: `~/ros2_ws` (ör. `engel_kacis` paketi)
-- Haritalar & Parametreler: `~/haritalar/` (`ilk_haritam.yaml`, `my_burger.yaml` veya menüden seçilecek diğer `.yaml` dosyaları)
-
-> Haritalar ve `~/ros2_ws` mevcut değilse bile betik menü üzerinden kurulum, SLAM haritalama ve yeni harita kaydetme akışını destekler.
